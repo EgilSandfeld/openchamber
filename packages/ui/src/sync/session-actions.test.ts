@@ -14,6 +14,8 @@ let sessionShareResult: { data?: unknown; error?: unknown; response?: { status?:
 let sessionUpdateResult: { data?: unknown; error?: unknown; response?: { status?: number } } = {}
 let sessionMessagesResult: { data?: unknown; error?: unknown; response?: { status?: number } } = { data: [] }
 let sessionDeleteError: unknown | null = null
+let sessionChildrenResults: Record<string, Session[]> = {}
+let sessionChildrenErrorFor: string | null = null
 const globalUpsertedSessions: unknown[] = []
 const globalRemovedSessionIds: string[] = []
 const deletedCleanupIdentities: Array<{ runtimeKey: string; directory: string; sessionId: string }> = []
@@ -124,6 +126,11 @@ mock.module("@/lib/opencode/client", () => ({
     },
     getDirectory: () => "/test/project",
     getSdkClient: () => mockSdk,
+    getSessionChildren: mock((sessionId: string, directory?: string | null) => {
+      replyCalls.push({ method: "session.children", params: { sessionID: sessionId, directory } })
+      if (sessionChildrenErrorFor === sessionId) throw new Error("children failed")
+      return Promise.resolve(sessionChildrenResults[sessionId] ?? [])
+    }),
     replyToPermission: mock((requestId: string, reply: string, options?: { directory?: string | null }) => {
       replyCalls.push({ method: "permission.reply", params: { requestID: requestId, reply, directory: options?.directory } })
       return Promise.resolve(true)
@@ -426,6 +433,60 @@ describe("confirmed session removal", () => {
     expect(await archiveSession("session-a")).toBe(true)
     expect(source.getState().session).toEqual([])
     expect((globalUpsertedSessions[0] as Session)?.time?.archived).toBe(2)
+  })
+})
+
+describe("loadSessionDescendants", () => {
+  beforeEach(() => {
+    replyCalls.length = 0
+    sessionChildrenResults = {}
+    sessionChildrenErrorFor = null
+  })
+
+  test("loads unloaded children and grandchildren, including through archived intermediates", async () => {
+    const source = createStore({}, {
+      session: [{ id: "parent", directory: "/test/project", time: { created: 1 } } as Session],
+    })
+    sessionChildrenResults = {
+      parent: [
+        { id: "unloaded-child", directory: "/test/project", time: { created: 1 } } as Session,
+        { id: "archived-child", directory: "/test/project", time: { created: 1, archived: 2 } } as Session,
+      ],
+      "unloaded-child": [],
+      "archived-child": [
+        { id: "unloaded-grandchild", directory: "/test/project", time: { created: 1 } } as Session,
+      ],
+      "unloaded-grandchild": [],
+    }
+    const { loadSessionDescendants, setActionRefs } = await import("./session-actions")
+    setActionRefs(mockSdk as unknown as OpencodeClient, createChildStores([["/test/project", source]]), () => "/test/project")
+
+    const descendants = await loadSessionDescendants("parent")
+
+    expect(descendants.map((session) => session.id)).toEqual([
+      "unloaded-child",
+      "archived-child",
+      "unloaded-grandchild",
+    ])
+    expect(replyCalls.filter((call) => call.method === "session.children").map((call) => call.params.sessionID))
+      .toEqual(["parent", "unloaded-child", "archived-child", "unloaded-grandchild"])
+  })
+
+  test("does not archive any session when authoritative descendant loading fails", async () => {
+    const source = createStore({}, {
+      session: [{ id: "parent", directory: "/test/project", time: { created: 1 } } as Session],
+    })
+    sessionChildrenResults = {
+      parent: [{ id: "unloaded-child", directory: "/test/project", time: { created: 1 } } as Session],
+    }
+    sessionChildrenErrorFor = "unloaded-child"
+    const { loadSessionDescendants, setActionRefs } = await import("./session-actions")
+    setActionRefs(mockSdk as unknown as OpencodeClient, createChildStores([["/test/project", source]]), () => "/test/project")
+
+    await expect(loadSessionDescendants("parent")).rejects.toThrow("children failed")
+
+    expect(replyCalls.filter((call) => call.method === "session.update")).toEqual([])
+    expect(source.getState().session.map((session) => session.id)).toEqual(["parent"])
   })
 })
 

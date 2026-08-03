@@ -824,6 +824,30 @@ export async function archiveSession(sessionId: string): Promise<boolean> {
   }
 }
 
+/**
+ * Load the complete descendant tree from OpenCode rather than from the lazy
+ * sidebar stores. The server may return archived intermediate nodes, which must
+ * still be traversed to find active descendants below them.
+ */
+export async function loadSessionDescendants(sessionId: string): Promise<Session[]> {
+  const descendants: Session[] = []
+  const visited = new Set([sessionId])
+
+  const visit = async (id: string, directory: string | undefined): Promise<void> => {
+    const children = await opencodeClient.getSessionChildren(id, directory)
+
+    for (const child of children) {
+      if (visited.has(child.id)) continue
+      visited.add(child.id)
+      descendants.push(child)
+      const childDirectory = (child as Session & { directory?: string | null }).directory ?? directory
+      await visit(child.id, childDirectory ?? undefined)
+    }
+  }
+
+  await visit(sessionId, getSessionDirectory(sessionId))
+  return descendants
+}
 export async function updateSessionTitle(sessionId: string, title: string): Promise<void> {
   const sessionDirectory = getSessionDirectory(sessionId)
   const session = await opencodeClient.updateSession(sessionId, { title }, sessionDirectory)
