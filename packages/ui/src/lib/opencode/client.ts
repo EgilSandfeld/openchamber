@@ -540,6 +540,15 @@ class OpencodeService {
     return unwrapSdkData(response, 'session.get');
   }
 
+  async getSessionChildren(id: string, directory?: string | null): Promise<Session[]> {
+    const requestDirectory = this.normalizeCandidatePath(directory) ?? this.currentDirectory;
+    const response = await this.client.session.children({
+      sessionID: id,
+      ...(requestDirectory ? { directory: requestDirectory } : {}),
+    });
+    return unwrapSdkData(response, 'session.children');
+  }
+
   async deleteSession(id: string, directory?: string | null): Promise<boolean> {
     const requestDirectory = this.normalizeCandidatePath(directory) ?? this.currentDirectory;
     const response = await this.client.session.delete({

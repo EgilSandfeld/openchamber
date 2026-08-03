@@ -966,6 +966,36 @@ export type ArchiveSessionsOptions = {
 }
 
 /**
+ * Load the complete descendant tree from OpenCode rather than from the lazy
+ * sidebar stores. The server may return archived intermediate nodes, which must
+ * still be traversed to find active descendants below them.
+ */
+export async function loadSessionDescendants(
+  sessionId: string,
+  expectedRuntimeKey = getRuntimeKey(),
+): Promise<Session[]> {
+  const descendants: Session[] = []
+  const visited = new Set([sessionId])
+
+  const visit = async (id: string, directory: string | undefined): Promise<void> => {
+    if (isStaleRuntime(expectedRuntimeKey)) throw new Error("runtime changed")
+    const children = await opencodeClient.getSessionChildren(id, directory)
+    if (isStaleRuntime(expectedRuntimeKey)) throw new Error("runtime changed")
+
+    for (const child of children) {
+      if (visited.has(child.id)) continue
+      visited.add(child.id)
+      descendants.push(child)
+      const childDirectory = (child as Session & { directory?: string | null }).directory ?? directory
+      await visit(child.id, childDirectory ?? undefined)
+    }
+  }
+
+  await visit(sessionId, getSessionDirectory(sessionId))
+  return descendants
+}
+
+/**
  * Archive several sessions sequentially, preserving partial results.
  *
  * One failed session never blocks or erases the others: it is reported in

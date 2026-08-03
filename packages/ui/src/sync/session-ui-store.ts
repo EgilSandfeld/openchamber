@@ -49,6 +49,7 @@ import {
   deleteSessions as deleteSessionsAction,
   archiveSession as archiveSessionAction,
   archiveSessions as archiveSessionsAction,
+  loadSessionDescendants as loadSessionDescendantsAction,
   updateSessionTitle as updateSessionTitleAction,
   shareSession as shareSessionAction,
   unshareSession as unshareSessionAction,
@@ -327,8 +328,9 @@ export type SessionUIState = {
   createSession: (title?: string, directoryOverride?: string | null, parentID?: string | null, metadata?: Record<string, unknown>) => Promise<Session | null>
   deleteSession: (id: string, options?: DeleteSessionOptions) => Promise<boolean>
   deleteSessions: (ids: string[], options?: DeleteSessionsOptions) => Promise<{ deletedIds: string[]; failedIds: string[] }>
-  archiveSession: (id: string) => Promise<boolean>
+  archiveSession: (id: string, expectedRuntimeKey?: string) => Promise<boolean>
   archiveSessions: (ids: string[], options?: ArchiveSessionsOptions) => Promise<{ archivedIds: string[]; failedIds: string[] }>
+  loadSessionDescendants: (id: string, expectedRuntimeKey?: string) => Promise<Session[]>
   updateSessionTitle: (sessionId: string, title: string) => Promise<void>
   shareSession: (sessionId: string) => Promise<Session | null>
   unshareSession: (sessionId: string) => Promise<Session | null>
@@ -1298,9 +1300,11 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
 
   deleteSessions: (ids, options) => deleteSessionsAction(ids, options),
 
-  archiveSession: (id) => archiveSessionAction(id),
+  archiveSession: (id, expectedRuntimeKey) => archiveSessionAction(id, expectedRuntimeKey),
 
   archiveSessions: (ids, options) => archiveSessionsAction(ids, options),
+
+  loadSessionDescendants: (id, expectedRuntimeKey) => loadSessionDescendantsAction(id, expectedRuntimeKey),
 
   // ---------------------------------------------------------------------------
   // updateSessionTitle — calls SDK, SSE event updates child store
