@@ -829,6 +829,7 @@ const SessionSidebarComponent: React.FC<SessionSidebarProps> = ({
   const archiveSessions = useSessionUIStore((state) => state.archiveSessions);
   const unarchiveSession = useSessionUIStore((state) => state.unarchiveSession);
   const unarchiveSessions = useSessionUIStore((state) => state.unarchiveSessions);
+  const loadSessionDescendants = useSessionUIStore((state) => state.loadSessionDescendants);
 
   const {
     copiedSessionId,
@@ -862,6 +863,7 @@ const SessionSidebarComponent: React.FC<SessionSidebarProps> = ({
     archiveSession,
     archiveSessions,
     unarchiveSession,
+    loadSessionDescendants,
     childrenMap,
     showDeletionDialog,
     setDeleteSessionConfirm,

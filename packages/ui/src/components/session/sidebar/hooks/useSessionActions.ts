@@ -41,6 +41,7 @@ type Args = {
   archiveSession: (id: string) => Promise<boolean>;
   archiveSessions: (ids: string[]) => Promise<{ archivedIds: string[]; failedIds: string[] }>;
   unarchiveSession: (id: string) => Promise<boolean>;
+  loadSessionDescendants: (id: string) => Promise<Session[]>;
   childrenMap: Map<string, Session[]>;
   showDeletionDialog: boolean;
   setDeleteSessionConfirm: DeleteSessionConfirmSetter;
@@ -177,9 +178,12 @@ export const useSessionActions = (args: Args) => {
 
   const collectDescendants = React.useCallback((sessionId: string): Session[] => {
     const collected: Session[] = [];
+    const visited = new Set([sessionId]);
     const visit = (id: string) => {
       const children = args.childrenMap.get(id) ?? [];
       children.forEach((child) => {
+        if (visited.has(child.id)) return;
+        visited.add(child.id);
         collected.push(child);
         visit(child.id);
       });
@@ -188,9 +192,8 @@ export const useSessionActions = (args: Args) => {
     return collected;
   }, [args.childrenMap]);
 
-  // Archive cascades to subagents that aren't already archived; hard-delete
-  // cascades to every descendant unconditionally. We collect once and filter
-  // per-action so the dialog count and the executed ID list always agree.
+  // Archive excludes already archived descendants; hard-delete includes every
+  // loaded descendant. The archive path obtains its own authoritative snapshot.
   const filterDescendantsForAction = React.useCallback(
     (descendants: Session[], shouldHardDelete: boolean): Session[] => {
       if (shouldHardDelete) return descendants;
@@ -259,9 +262,38 @@ export const useSessionActions = (args: Args) => {
     [args, collectDescendants, filterDescendantsForAction, t],
   );
 
+  const prepareArchiveSession = React.useCallback(
+    async (session: Session, source?: DeleteSessionSource) => {
+      let descendants: Session[];
+      try {
+        descendants = await args.loadSessionDescendants(session.id);
+      } catch {
+        toast.error(t('sessions.sidebar.session.archive.error'));
+        return;
+      }
+
+      const descendantIds = filterDescendantsForAction(descendants, false).map((child) => child.id);
+      if (!args.showDeletionDialog || source?.skipConfirm === true) {
+        await executeDeleteSession(session, source, { descendantIds });
+        return;
+      }
+      args.setDeleteSessionConfirm({
+        session,
+        descendantCount: descendantIds.length,
+        descendantIds,
+        archivedBucket: false,
+      });
+    },
+    [args, executeDeleteSession, filterDescendantsForAction, t],
+  );
+
   const handleDeleteSession = React.useCallback(
     (session: Session, source?: DeleteSessionSource) => {
       const shouldHardDelete = source?.archivedBucket === true || source?.hardDelete === true;
+      if (!shouldHardDelete) {
+        void prepareArchiveSession(session, source);
+        return;
+      }
       const effectiveDescendantIds = filterDescendantsForAction(
         collectDescendants(session.id),
         shouldHardDelete,
@@ -277,7 +309,7 @@ export const useSessionActions = (args: Args) => {
         archivedBucket: shouldHardDelete,
       });
     },
-    [args, collectDescendants, executeDeleteSession, filterDescendantsForAction],
+    [args, collectDescendants, executeDeleteSession, filterDescendantsForAction, prepareArchiveSession],
   );
 
   const confirmDeleteSession = React.useCallback(async () => {

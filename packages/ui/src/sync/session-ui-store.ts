@@ -58,6 +58,7 @@ import {
   archiveSessions as archiveSessionsAction,
   unarchiveSession as unarchiveSessionAction,
   unarchiveSessions as unarchiveSessionsAction,
+  loadSessionDescendants as loadSessionDescendantsAction,
   updateSessionTitle as updateSessionTitleAction,
   shareSession as shareSessionAction,
   unshareSession as unshareSessionAction,
@@ -341,6 +342,7 @@ export type SessionUIState = {
   archiveSessions: (ids: string[], options?: ArchiveSessionsOptions) => Promise<{ archivedIds: string[]; failedIds: string[] }>
   unarchiveSession: (id: string) => Promise<boolean>
   unarchiveSessions: (ids: string[], options?: UnarchiveSessionsOptions) => Promise<{ restoredIds: string[]; failedIds: string[] }>
+  loadSessionDescendants: (id: string) => Promise<Session[]>
   updateSessionTitle: (sessionId: string, title: string) => Promise<void>
   shareSession: (sessionId: string) => Promise<Session | null>
   unshareSession: (sessionId: string) => Promise<Session | null>
@@ -1432,6 +1434,7 @@ export const useSessionUIStore = create<SessionUIState>()((set, get) => ({
   unarchiveSession: (id) => unarchiveSessionAction(id),
 
   unarchiveSessions: (ids, options) => unarchiveSessionsAction(ids, options),
+  loadSessionDescendants: (id) => loadSessionDescendantsAction(id),
 
   // ---------------------------------------------------------------------------
   // updateSessionTitle — calls SDK, SSE event updates child store
