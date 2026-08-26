@@ -193,7 +193,7 @@ const runPromptAsync = async ({ baseUrl, authHeaders, sessionID, directory, payl
   }
 };
 
-const createSession = async ({ baseUrl, authHeaders, directory, title }) => {
+const createSession = async ({ baseUrl, authHeaders, directory, title, metadata }) => {
   const sessionUrl = new URL(`${baseUrl}/session`);
   sessionUrl.searchParams.set('directory', directory);
   const response = await fetch(sessionUrl.toString(), {
@@ -204,7 +204,7 @@ const createSession = async ({ baseUrl, authHeaders, directory, title }) => {
       'content-type': 'application/json',
       accept: 'application/json',
     },
-    body: JSON.stringify({ directory, ...(title ? { title } : {}) }),
+    body: JSON.stringify({ directory, ...(title ? { title } : {}), ...(metadata ? { metadata } : {}) }),
   });
 
   if (!response.ok) {
@@ -219,6 +219,36 @@ const createSession = async ({ baseUrl, authHeaders, directory, title }) => {
   }
   return sessionID;
 };
+
+const patchSessionMetadata = async ({ baseUrl, authHeaders, sessionID, directory, metadata }) => {
+  const url = new URL(`${baseUrl}/session/${encodeURIComponent(sessionID)}`);
+  url.searchParams.set('directory', directory);
+  const response = await fetch(url.toString(), {
+    method: 'PATCH',
+    headers: {
+      ...authHeaders,
+      ...buildDirectoryHeaders(directory),
+      'content-type': 'application/json',
+      accept: 'application/json',
+    },
+    body: JSON.stringify({ metadata }),
+  });
+  if (!response.ok) throw new Error(`session metadata patch failed (${response.status})`);
+};
+
+const idempotencyState = (session) => session?.metadata?.openchamber?.idempotency;
+
+const isArchivedSession = (session) => session?.archived === true
+  || (session?.time?.archived !== undefined && session.time.archived !== null);
+
+const idempotencyDetails = ({ key, phase, model, agent, variant, dispatchedAsCommand }) => ({
+  key,
+  phase,
+  ...(model ? { model } : {}),
+  ...(agent ? { agent } : {}),
+  ...(variant ? { variant } : {}),
+  ...(typeof dispatchedAsCommand === 'boolean' ? { dispatchedAsCommand } : {}),
+});
 
 const forkSession = async ({ client, sessionID, directory, messageID }) => {
   const response = await client.session.fork({
@@ -298,6 +328,72 @@ export const createOpenChamberSessionService = (dependencies) => {
     emitSessionCreatedEvent,
     createSessionGoal: createSessionGoalOverride,
   } = dependencies;
+
+  const listKeyedSessions = async ({ baseUrl, authHeaders, directory, key }) => {
+    const url = new URL(`${baseUrl}/experimental/session`);
+    url.searchParams.set('directory', directory);
+    url.searchParams.set('roots', 'true');
+    url.searchParams.set('archived', 'true');
+    const response = await fetch(url.toString(), {
+      headers: { ...authHeaders, ...buildDirectoryHeaders(directory), accept: 'application/json' },
+    });
+    if (!response.ok) throw new Error(`keyed session lookup failed (${response.status})`);
+    const nextCursor = response.headers?.get?.('x-next-cursor');
+    if (typeof nextCursor === 'string' && nextCursor.trim()) {
+      throw new Error('keyed session lookup is paginated; uniqueness is unknown');
+    }
+    const body = await response.json().catch(() => null);
+    const sessions = Array.isArray(body) ? body : (Array.isArray(body?.data) ? body.data : null);
+    if (!sessions) throw new Error('keyed session lookup returned an invalid response');
+    return sessions.filter((session) => idempotencyState(session)?.key === key);
+  };
+
+  const ambiguousKeyedSession = ({ message, session, directory, action = 'keyed-session-ambiguous' }) => {
+    throw new OpenChamberControlError(message, 500, {
+      partial: true,
+      partialAction: action,
+      ...(asNonEmptyString(session?.id) ? { sessionId: session.id } : {}),
+      directory,
+    });
+  };
+
+  const recoveredKeyedResult = ({ session, directory }) => {
+    const state = idempotencyState(session);
+    return {
+      sessionId: session.id,
+      directory: asNonEmptyString(session?.directory) || directory,
+      ...(state?.model ? { model: state.model } : {}),
+      ...(asNonEmptyString(state?.agent) ? { agent: state.agent } : {}),
+      ...(asNonEmptyString(state?.variant) ? { variant: state.variant } : {}),
+      promptDispatched: true,
+      dispatchedAsCommand: state?.dispatchedAsCommand === true,
+    };
+  };
+
+  const validateRequestedSelection = async ({ directory, requestedModel, requestedAgent, requestedVariant }) => {
+    if (!requestedModel && !requestedAgent && !requestedVariant) return;
+    const { providers, agents } = await fetchSelectionInputs({
+      buildOpenCodeUrl,
+      authHeaders: getOpenCodeAuthHeaders(),
+      directory,
+      readSettingsFromDiskMigrated,
+    });
+    if (requestedAgent && agents.length > 0) {
+      const selectedAgent = agents.find((entry) => entry?.name === requestedAgent);
+      if (!selectedAgent) throw new OpenChamberControlError(`Unknown agent '${requestedAgent}' for ${directory}`, 400);
+      if (!isPrimaryAgentMode(selectedAgent.mode)) {
+        throw new OpenChamberControlError(`Agent '${requestedAgent}' is a subagent and cannot receive a prompt directly`, 400);
+      }
+    }
+    if (requestedModel && providers.length > 0) {
+      if (!hasProviderModel(providers, requestedModel.providerID, requestedModel.modelID)) {
+        throw new OpenChamberControlError(`Unknown model '${requestedModel.providerID}/${requestedModel.modelID}' for ${directory}`, 400);
+      }
+      if (requestedVariant && !resolveVariant(providers, requestedModel.providerID, requestedModel.modelID, requestedVariant)) {
+        throw new OpenChamberControlError(`Unknown variant '${requestedVariant}' for model '${requestedModel.providerID}/${requestedModel.modelID}'`, 400);
+      }
+    }
+  };
 
   // Last user message of an existing session, as a selection to reuse. Returns
   // null when the session has no user message carrying a model.
@@ -453,6 +549,10 @@ export const createOpenChamberSessionService = (dependencies) => {
     const model = resolveRequestedModel(payload);
     const agent = asNonEmptyString(payload.agent);
     const variant = asNonEmptyString(payload.variant);
+    const idempotencyKey = payload.idempotencyKey === undefined ? null : asNonEmptyString(payload.idempotencyKey);
+    if (payload.idempotencyKey !== undefined && !idempotencyKey) {
+      throw new OpenChamberControlError('idempotencyKey must be a non-empty string', 400);
+    }
 
     const resolvedDirectory = await resolveRequestedDirectory({
       payload,
@@ -480,16 +580,123 @@ export const createOpenChamberSessionService = (dependencies) => {
     const baseUrl = buildOpenCodeUrl('/', '').replace(/\/$/, '');
     const authHeaders = getOpenCodeAuthHeaders();
     const client = createOpencodeClient({ baseUrl, headers: authHeaders });
-    const sessionID = await createSession({
-      client,
-      baseUrl,
-      authHeaders,
-      directory: sessionDirectory,
-      ...(title ? { title } : {}),
-    });
+
+    let sessionID;
+    let keyedSession = null;
+    if (idempotencyKey) {
+      let matches;
+      try {
+        matches = await listKeyedSessions({ baseUrl, authHeaders, directory: sessionDirectory, key: idempotencyKey });
+      } catch (error) {
+        ambiguousKeyedSession({
+          message: `Ambiguous keyed session lookup: ${error.message}`,
+          directory: sessionDirectory,
+        });
+      }
+      if (matches.length > 1) {
+        ambiguousKeyedSession({
+          message: 'Ambiguous keyed session lookup: multiple sessions matched',
+          session: matches[0],
+          directory: sessionDirectory,
+        });
+      }
+      if (matches.length === 1) {
+        keyedSession = matches[0];
+        sessionID = asNonEmptyString(keyedSession.id);
+        if (!sessionID || isArchivedSession(keyedSession)) {
+          ambiguousKeyedSession({
+            message: isArchivedSession(keyedSession)
+              ? 'Ambiguous keyed session lookup: matching session is archived'
+              : 'Ambiguous keyed session lookup: matching session has no ID',
+            session: keyedSession,
+            directory: sessionDirectory,
+          });
+        }
+        const phase = idempotencyState(keyedSession)?.phase;
+        if (phase === 'dispatched') return recoveredKeyedResult({ session: keyedSession, directory: sessionDirectory });
+        if (phase !== 'created') {
+          ambiguousKeyedSession({
+            message: `Ambiguous keyed session '${sessionID}': invalid dispatch phase`,
+            session: keyedSession,
+            directory: sessionDirectory,
+          });
+        }
+      }
+    }
+
+    if (prompt && idempotencyKey) {
+      await validateRequestedSelection({
+        directory: sessionDirectory,
+        requestedModel: model,
+        requestedAgent: agent,
+        requestedVariant: variant,
+      });
+    }
+
+    if (!sessionID) {
+      let createError = null;
+      try {
+        sessionID = await createSession({
+          client,
+          baseUrl,
+          authHeaders,
+          directory: sessionDirectory,
+          ...(title ? { title } : {}),
+          ...(idempotencyKey
+            ? { metadata: { openchamber: { idempotency: idempotencyDetails({ key: idempotencyKey, phase: 'created', model, agent, variant }) } } }
+            : {}),
+        });
+      } catch (error) {
+        if (!idempotencyKey) throw error;
+        createError = error;
+      }
+
+      if (idempotencyKey) {
+        let matches;
+        try {
+          matches = await listKeyedSessions({ baseUrl, authHeaders, directory: sessionDirectory, key: idempotencyKey });
+        } catch (error) {
+          ambiguousKeyedSession({
+            message: `Ambiguous keyed create: reconciliation failed: ${error.message}`,
+            session: { id: sessionID },
+            directory: sessionDirectory,
+            action: 'keyed-create-ambiguous',
+          });
+        }
+        if (matches.length !== 1 || isArchivedSession(matches[0])) {
+          ambiguousKeyedSession({
+            message: matches.length === 0
+              ? `Ambiguous keyed create: reconciliation found no matching session${createError ? ` after ${createError.message}` : ''}`
+              : 'Ambiguous keyed create: reconciliation is not uniquely active',
+            session: matches[0] || { id: sessionID },
+            directory: sessionDirectory,
+            action: 'keyed-create-ambiguous',
+          });
+        }
+        keyedSession = matches[0];
+        sessionID = keyedSession.id;
+        if (idempotencyState(keyedSession)?.phase !== 'created') {
+          ambiguousKeyedSession({
+            message: `Ambiguous keyed create: session '${sessionID}' has an invalid dispatch phase`,
+            session: keyedSession,
+            directory: sessionDirectory,
+            action: 'keyed-create-ambiguous',
+          });
+        }
+      }
+    }
 
     let dispatch = { model, agent, variant, promptDispatched: false, dispatchedAsCommand: false };
     if (prompt) {
+      if (idempotencyKey) {
+        await patchSessionMetadata({
+          baseUrl,
+          authHeaders,
+          sessionID,
+          directory: sessionDirectory,
+          metadata: { openchamber: { idempotency: idempotencyDetails({ key: idempotencyKey, phase: 'dispatching', model, agent, variant }) } },
+        });
+      }
       dispatch = await dispatchPrompt({
         client,
         baseUrl,
@@ -502,6 +709,43 @@ export const createOpenChamberSessionService = (dependencies) => {
         requestedAgent: agent,
         requestedVariant: variant,
       });
+      if (idempotencyKey) {
+        if (!dispatch.promptDispatched) {
+          ambiguousKeyedSession({
+            message: 'Ambiguous keyed dispatch: OpenCode accepted the prompt but dispatch was not confirmed',
+            session: { id: sessionID },
+            directory: sessionDirectory,
+            action: 'dispatch-accepted',
+          });
+        }
+        try {
+          await patchSessionMetadata({
+            baseUrl,
+            authHeaders,
+            sessionID,
+            directory: sessionDirectory,
+            metadata: {
+              openchamber: {
+                idempotency: idempotencyDetails({
+                  key: idempotencyKey,
+                  phase: 'dispatched',
+                  model: dispatch.model,
+                  agent: dispatch.agent,
+                  variant: dispatch.variant,
+                  dispatchedAsCommand: dispatch.dispatchedAsCommand,
+                }),
+              },
+            },
+          });
+        } catch (error) {
+          ambiguousKeyedSession({
+            message: `Ambiguous keyed dispatch: OpenCode accepted the prompt but final metadata write failed: ${error.message}`,
+            session: { id: sessionID },
+            directory: sessionDirectory,
+            action: 'dispatch-accepted',
+          });
+        }
+      }
     }
 
     const result = {

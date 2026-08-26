@@ -609,4 +609,204 @@ describe('openchamber session routes', () => {
       globalThis.fetch = originalFetch;
     }
   });
+
+  it('uses the authoritative all-session lookup and fails closed when it is paginated', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url) => {
+      if (String(url).includes('/experimental/session')) {
+        return { ok: true, headers: new Headers({ 'x-next-cursor': 'next-page' }), json: async () => [] };
+      }
+      throw new Error(`unexpected request: ${url}`);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'key_1' })
+        .expect(500);
+
+      const lookup = new URL(fetchMock.mock.calls[0][0]);
+      expect(lookup.searchParams.get('roots')).toBe('true');
+      expect(lookup.searchParams.get('archived')).toBe('true');
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+      expect(fetchMock.mock.calls.some(([url]) => new URL(url).pathname === '/session')).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('recovers a unique active created session after an ambiguous keyed create', async () => {
+    const originalFetch = globalThis.fetch;
+    let lookupCount = 0;
+    const key = 'key_recover';
+    const recovered = {
+      id: 'ses_recovered',
+      directory: '/repo/app',
+      metadata: { openchamber: { idempotency: { key, phase: 'created' } } },
+    };
+    globalThis.fetch = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) {
+        lookupCount += 1;
+        return { ok: true, headers: new Headers(), json: async () => (lookupCount === 1 ? [] : [recovered]) };
+      }
+      if (text.includes('/config/providers')) return { ok: true, json: async () => ({ providers: [{ id: 'openai', models: [{ id: 'gpt-5.5' }] }] }) };
+      if (text.includes('/agent')) return { ok: true, json: async () => [{ name: 'build', mode: 'primary' }] };
+      if (text.includes('/config')) return { ok: true, json: async () => ({}) };
+      if (text.includes('/session?directory')) throw new Error('connection closed after create');
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      if (options.method === 'PATCH') return { ok: true };
+      throw new Error(`unexpected request: ${url}`);
+    });
+    try {
+      const { app } = createApp();
+      const response = await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key })
+        .expect(200);
+
+      expect(response.body).toMatchObject({ sessionId: 'ses_recovered', promptDispatched: true });
+      expect(globalThis.fetch.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(true);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('fails closed for archived, malformed, or dispatching keyed matches', async () => {
+    const originalFetch = globalThis.fetch;
+    const cases = [
+      { id: 'ses_archived', time: { archived: 1 }, metadata: { openchamber: { idempotency: { key: 'archived', phase: 'created' } } } },
+      { id: 'ses_unknown', metadata: { openchamber: { idempotency: { key: 'unknown', phase: 'wat' } } } },
+      { id: 'ses_dispatching', metadata: { openchamber: { idempotency: { key: 'dispatching', phase: 'dispatching' } } } },
+    ];
+    let match = null;
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/experimental/session')) return { ok: true, headers: new Headers(), json: async () => [match] };
+      throw new Error(`unexpected request: ${url}`);
+    });
+    try {
+      const { app } = createApp();
+      for (const entry of cases) {
+        match = entry;
+        const response = await request(app)
+          .post('/api/openchamber/sessions')
+          .send({ directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: entry.metadata.openchamber.idempotency.key })
+          .expect(500);
+        expect(response.body).toMatchObject({ partial: true, sessionId: entry.id, directory: '/repo/app' });
+      }
+      expect(globalThis.fetch.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+      expect(globalThis.fetch.mock.calls.some(([url]) => new URL(url).pathname === '/session')).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('recovers a dispatched keyed receiver before validating its now-unavailable selection', async () => {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/experimental/session')) {
+        return {
+          ok: true,
+          headers: new Headers(),
+          json: async () => [{
+            id: 'ses_done',
+            directory: '/repo/app',
+            metadata: { openchamber: { idempotency: { key: 'done', phase: 'dispatched', model: { providerID: 'openai', modelID: 'retired' }, agent: 'build' } } },
+          }],
+        };
+      }
+      throw new Error(`selection lookup must not run: ${url}`);
+    });
+    try {
+      const { app } = createApp();
+      const response = await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', prompt: 'Run', model: 'openai/retired', idempotencyKey: 'done' })
+        .expect(200);
+      expect(response.body).toMatchObject({ sessionId: 'ses_done', promptDispatched: true });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('does not replay after a final dispatch metadata write fails', async () => {
+    const originalFetch = globalThis.fetch;
+    const key = 'key_dispatch';
+    let phase = 'none';
+    let patchCount = 0;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) {
+        const sessions = phase === 'none' ? [] : [{
+          id: 'ses_created',
+          directory: '/repo/app',
+          metadata: { openchamber: { idempotency: { key, phase } } },
+        }];
+        return { ok: true, headers: new Headers(), json: async () => sessions };
+      }
+      if (text.includes('/config/providers')) return { ok: true, json: async () => ({ providers: [{ id: 'openai', models: [{ id: 'gpt-5.5' }] }] }) };
+      if (text.includes('/agent')) return { ok: true, json: async () => [{ name: 'build', mode: 'primary' }] };
+      if (text.includes('/config')) return { ok: true, json: async () => ({}) };
+      if (text.includes('/session?directory')) {
+        phase = 'created';
+        return { ok: true, json: async () => ({ id: 'ses_created' }) };
+      }
+      if (options.method === 'PATCH') {
+        patchCount += 1;
+        phase = 'dispatching';
+        return { ok: patchCount !== 2, status: 500 };
+      }
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      throw new Error(`unexpected request: ${url}`);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      const body = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key };
+      const first = await request(app).post('/api/openchamber/sessions').send(body).expect(500);
+      expect(first.body).toMatchObject({
+        partial: true,
+        partialAction: 'dispatch-accepted',
+        sessionId: 'ses_created',
+        directory: '/repo/app',
+      });
+      await request(app).post('/api/openchamber/sessions').send(body).expect(500);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url]) => new URL(url).pathname === '/session')).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('returns a keyed-create ambiguity when reconciliation fails or finds no match', async () => {
+    const originalFetch = globalThis.fetch;
+    for (const postCreateLookup of ['none', 'failed']) {
+      let lookupCount = 0;
+      const fetchMock = vi.fn(async (url) => {
+        const text = String(url);
+        if (text.includes('/experimental/session')) {
+          lookupCount += 1;
+          if (lookupCount === 1) return { ok: true, headers: new Headers(), json: async () => [] };
+          if (postCreateLookup === 'failed') return { ok: false, status: 503, headers: new Headers() };
+          return { ok: true, headers: new Headers(), json: async () => [] };
+        }
+        if (text.includes('/config/providers')) return { ok: true, json: async () => ({ providers: [{ id: 'openai', models: [{ id: 'gpt-5.5' }] }] }) };
+        if (text.includes('/agent')) return { ok: true, json: async () => [{ name: 'build', mode: 'primary' }] };
+        if (text.includes('/config')) return { ok: true, json: async () => ({}) };
+        if (text.includes('/session?directory')) return { ok: true, json: async () => ({ id: 'ses_once' }) };
+        throw new Error(`unexpected request: ${url}`);
+      });
+      globalThis.fetch = fetchMock;
+      const { app } = createApp();
+      const response = await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: `key_${postCreateLookup}` })
+        .expect(500);
+      expect(response.body).toMatchObject({ partial: true, partialAction: 'keyed-create-ambiguous', sessionId: 'ses_once' });
+      expect(fetchMock.mock.calls.filter(([url]) => new URL(url).pathname === '/session')).toHaveLength(1);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+    }
+    globalThis.fetch = originalFetch;
+  });
 });
