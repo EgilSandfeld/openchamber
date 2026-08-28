@@ -1,4 +1,8 @@
 import express from 'express';
+import { createHash, randomUUID } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { createOpencodeClient } from '@opencode-ai/sdk/v2';
 import { createWorktree, getWorktreeBootstrapStatus, resolvePrimaryWorktreeRoot } from '../git/index.js';
 import { expandSnippets } from '../opencode/snippets.js';
@@ -217,7 +221,7 @@ const runPromptAsync = async ({ baseUrl, authHeaders, sessionID, directory, payl
   }
 };
 
-const createSession = async ({ baseUrl, authHeaders, directory, title }) => {
+const createSession = async ({ baseUrl, authHeaders, directory, title, metadata }) => {
   const sessionUrl = new URL(`${baseUrl}/session`);
   sessionUrl.searchParams.set('directory', directory);
   const response = await fetch(sessionUrl.toString(), {
@@ -228,7 +232,7 @@ const createSession = async ({ baseUrl, authHeaders, directory, title }) => {
       'content-type': 'application/json',
       accept: 'application/json',
     },
-    body: JSON.stringify({ directory, ...(title ? { title } : {}) }),
+    body: JSON.stringify({ directory, ...(title ? { title } : {}), ...(metadata ? { metadata } : {}) }),
   });
 
   if (!response.ok) {
@@ -242,6 +246,225 @@ const createSession = async ({ baseUrl, authHeaders, directory, title }) => {
     throw new Error('failed to create session');
   }
   return sessionID;
+};
+
+const isRecord = (value) => Boolean(value && typeof value === 'object' && !Array.isArray(value));
+const SESSION_CREATE_METADATA_KEY = 'sessionCreate';
+const SESSION_CREATE_LIST_LIMIT = 10_000;
+const SESSION_CREATE_CLAIM_VERSION = 2;
+
+const isArchivedSession = (session) => session?.archived === true
+  || (session?.time?.archived !== undefined && session.time.archived !== null);
+
+const sessionCreateRecord = (session) => {
+  const record = session?.metadata?.openchamber?.[SESSION_CREATE_METADATA_KEY];
+  return isRecord(record) ? record : null;
+};
+
+const requestFingerprint = ({ directory, title, prompt, model, agent, variant }) => createHash('sha256')
+  .update(JSON.stringify({
+    directory,
+    title: title || null,
+    prompt: prompt || null,
+    model: model ? `${model.providerID}/${model.modelID}` : null,
+    agent: agent || null,
+    variant: variant || null,
+    goal: false,
+    goalTokenBudget: null,
+  }))
+  .digest('hex');
+
+const listKeyedSessions = async ({ baseUrl, authHeaders, idempotencyKey }) => {
+  const url = new URL(`${baseUrl}/experimental/session`);
+  url.searchParams.set('limit', String(SESSION_CREATE_LIST_LIMIT));
+  url.searchParams.set('roots', 'true');
+  url.searchParams.set('archived', 'true');
+  const response = await fetch(url.toString(), {
+    headers: { ...authHeaders, accept: 'application/json' },
+  });
+  if (!response.ok) throw new OpenChamberControlError('Unable to prove keyed session uniqueness', 500);
+  const nextCursor = response.headers?.get?.('x-next-cursor');
+  const body = await response.json().catch(() => null);
+  const sessions = Array.isArray(body) ? body : Array.isArray(body?.data) ? body.data : Array.isArray(body?.sessions) ? body.sessions : null;
+  if (!sessions || typeof nextCursor === 'string' && nextCursor.trim() || sessions.length >= SESSION_CREATE_LIST_LIMIT
+    || body?.next || body?.nextCursor || body?.hasMore === true || body?.truncated === true) {
+    throw new OpenChamberControlError('Unable to prove keyed session uniqueness', 500);
+  }
+  return sessions.filter((session) => sessionCreateRecord(session)?.idempotencyKey === idempotencyKey);
+};
+
+const defaultSessionCreateClaimDirectory = () => path.join(
+  process.env.OPENCHAMBER_DATA_DIR ? path.resolve(process.env.OPENCHAMBER_DATA_DIR) : path.join(os.homedir(), '.config', 'openchamber'),
+  'session-create-claims',
+);
+
+export const createSessionCreateClaimStore = ({ directory = defaultSessionCreateClaimDirectory(), fsPromises = fs, pathImpl = path } = {}) => {
+  const keyHash = (idempotencyKey) => createHash('sha256').update(idempotencyKey).digest('hex');
+  const claimPath = (idempotencyKey) => pathImpl.join(directory, `${keyHash(idempotencyKey)}.json`);
+  const lockPath = (idempotencyKey) => pathImpl.join(directory, `${keyHash(idempotencyKey)}.lock.json`);
+  const takeoverGuardPath = (idempotencyKey) => pathImpl.join(directory, `${keyHash(idempotencyKey)}.lock.takeover.json`);
+  const persistedState = (state) => ({
+    version: state.version,
+    key: state.key,
+    fingerprint: state.fingerprint,
+    directory: state.directory,
+    ownerInstanceId: state.ownerInstanceId,
+    ownerPid: state.ownerPid,
+    phase: state.phase,
+    ...(state.sessionID ? { sessionID: state.sessionID } : {}),
+    createdAt: state.createdAt,
+    updatedAt: state.updatedAt,
+    ...(isRecord(state.dispatchResult) ? {
+      dispatchResult: {
+        promptDispatched: state.dispatchResult.promptDispatched === true,
+        dispatchedAsCommand: state.dispatchResult.dispatchedAsCommand === true,
+        ...(asNonEmptyString(state.dispatchResult.promptError) ? { promptError: state.dispatchResult.promptError } : {}),
+      },
+    } : {}),
+  });
+  const read = async (idempotencyKey) => {
+    try {
+      const value = JSON.parse(await fsPromises.readFile(claimPath(idempotencyKey), 'utf8'));
+      if (!isRecord(value)) return null;
+      // Keep existing in-flight v2 claims recoverable; their next state write
+      // strips the payload fields that older versions persisted.
+      return {
+        ...value,
+        key: value.key || value.idempotencyKey,
+        fingerprint: value.fingerprint || value.requestFingerprint,
+      };
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      throw new OpenChamberControlError('Unable to read keyed session claim', 500);
+    }
+  };
+  const write = async (state) => {
+    const target = claimPath(state.key);
+    const temporary = `${target}.${process.pid}.${Math.random().toString(16).slice(2)}.tmp`;
+    await fsPromises.writeFile(temporary, JSON.stringify(persistedState(state)), 'utf8');
+    await fsPromises.rename(temporary, target);
+    return state;
+  };
+  const readLock = async (idempotencyKey) => {
+    try {
+      const value = JSON.parse(await fsPromises.readFile(lockPath(idempotencyKey), 'utf8'));
+      return isRecord(value) ? value : null;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return undefined;
+      return null;
+    }
+  };
+  return {
+    async claim(state) {
+      const target = claimPath(state.key);
+      await fsPromises.mkdir(directory, { recursive: true });
+      try {
+        await fsPromises.writeFile(target, JSON.stringify(persistedState(state)), { encoding: 'utf8', flag: 'wx' });
+        return { owner: true, state };
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw new OpenChamberControlError('Unable to create keyed session claim', 500);
+        const existing = await read(state.key);
+        if (!existing) throw new OpenChamberControlError('Unable to read keyed session claim', 500);
+        return { owner: false, state: existing };
+      }
+    },
+    read,
+    write,
+    async acquireLock(idempotencyKey, ownerInstanceId, isProcessAlive) {
+      await fsPromises.mkdir(directory, { recursive: true });
+      const target = lockPath(idempotencyKey);
+      const guardTarget = takeoverGuardPath(idempotencyKey);
+      for (;;) {
+        const token = randomUUID();
+        const now = Date.now();
+        try {
+          await fsPromises.writeFile(target, JSON.stringify({
+            token,
+            ownerInstanceId,
+            ownerPid: process.pid,
+            createdAt: now,
+            updatedAt: now,
+          }), { encoding: 'utf8', flag: 'wx' });
+          return {
+            acquired: true,
+            token,
+            async release() {
+              const current = await readLock(idempotencyKey);
+              if (current?.token !== token) return;
+              await fsPromises.unlink(target).catch((error) => {
+                if (error?.code !== 'ENOENT') throw error;
+              });
+            },
+          };
+        } catch (error) {
+          if (error?.code !== 'EEXIST') throw new OpenChamberControlError('Unable to create keyed session lock', 500);
+        }
+        const existing = await readLock(idempotencyKey);
+        if (existing === undefined) continue;
+        if (!existing || !Number.isInteger(existing.ownerPid) || existing.ownerPid <= 0
+          || existing.ownerPid === process.pid || await isProcessAlive(existing.ownerPid)) {
+          return { acquired: false };
+        }
+
+        const staleToken = existing.token;
+        if (typeof staleToken !== 'string' || !staleToken) return { acquired: false };
+        const guardToken = randomUUID();
+        try {
+          await fsPromises.writeFile(guardTarget, JSON.stringify({ token: guardToken }), { encoding: 'utf8', flag: 'wx' });
+        } catch (error) {
+          if (error?.code === 'EEXIST') return { acquired: false };
+          throw new OpenChamberControlError('Unable to create keyed session lock takeover guard', 500);
+        }
+        try {
+          const current = await readLock(idempotencyKey);
+          if (current?.token !== staleToken
+            || !Number.isInteger(current?.ownerPid)
+            || current.ownerPid <= 0
+            || current.ownerPid === process.pid
+            || await isProcessAlive(current.ownerPid)) {
+            return { acquired: false };
+          }
+          try {
+            await fsPromises.unlink(target);
+          } catch (error) {
+            if (error?.code !== 'ENOENT') throw new OpenChamberControlError('Unable to remove stale keyed session lock', 500);
+          }
+          try {
+            await fsPromises.writeFile(target, JSON.stringify({
+              token,
+              ownerInstanceId,
+              ownerPid: process.pid,
+              createdAt: now,
+              updatedAt: now,
+            }), { encoding: 'utf8', flag: 'wx' });
+            return {
+              acquired: true,
+              token,
+              async release() {
+                const currentLock = await readLock(idempotencyKey);
+                if (currentLock?.token !== token) return;
+                await fsPromises.unlink(target).catch((error) => {
+                  if (error?.code !== 'ENOENT') throw error;
+                });
+              },
+            };
+          } catch (error) {
+            if (error?.code === 'EEXIST') return { acquired: false };
+            throw new OpenChamberControlError('Unable to create keyed session lock', 500);
+          }
+        } finally {
+          const guard = await fsPromises.readFile(guardTarget, 'utf8')
+            .then((value) => JSON.parse(value))
+            .catch(() => null);
+          if (guard?.token === guardToken) {
+            await fsPromises.unlink(guardTarget).catch((error) => {
+              if (error?.code !== 'ENOENT') throw error;
+            });
+          }
+        }
+      }
+    },
+  };
 };
 
 const forkSession = async ({ client, sessionID, directory, messageID }) => {
@@ -422,7 +645,22 @@ export const createOpenChamberSessionService = (dependencies) => {
     emitSessionCreatedEvent,
     createSessionGoal: createSessionGoalOverride,
     sessionKnowledgeRuntime = null,
+    sessionCreateClaimDirectory,
+    sessionCreateClaimStore,
+    serviceInstanceId: serviceInstanceIdOverride,
+    isOwnerProcessAlive: isOwnerProcessAliveOverride,
   } = dependencies;
+  const claimStore = sessionCreateClaimStore || createSessionCreateClaimStore({ directory: sessionCreateClaimDirectory });
+  const serviceInstanceId = asNonEmptyString(serviceInstanceIdOverride) || randomUUID();
+  const isOwnerProcessAlive = isOwnerProcessAliveOverride || ((pid) => {
+    if (!Number.isInteger(pid) || pid <= 0) return false;
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch (error) {
+      return error?.code === 'EPERM';
+    }
+  });
 
   // Last user message of an existing session, as a selection to reuse. Returns
   // null when the session has no user message carrying a model.
@@ -702,7 +940,217 @@ export const createOpenChamberSessionService = (dependencies) => {
     return { directory, archived, failedIds };
   };
 
+  const keyedCreates = new Map();
+
+  const createKeyed = async ({ idempotencyKey, fingerprint, title, prompt, model, agent, variant, resolvedDirectory }) => {
+    const directory = resolvedDirectory.directory;
+    const baseUrl = buildOpenCodeUrl('/', '').replace(/\/$/, '');
+    const authHeaders = getOpenCodeAuthHeaders();
+    const client = createOpencodeClient({ baseUrl, headers: authHeaders });
+    const resultFor = (sessionID, dispatch, reused = false) => ({
+      sessionId: sessionID,
+      directory,
+      ...(resolvedDirectory.projectId ? { projectId: resolvedDirectory.projectId } : {}),
+      ...(title ? { title } : {}),
+      ...(prompt && dispatch.model ? { model: dispatch.model } : {}),
+      ...(prompt && dispatch.agent ? { agent: dispatch.agent } : {}),
+      ...(prompt && dispatch.variant ? { variant: dispatch.variant } : {}),
+      promptDispatched: dispatch.promptDispatched === true,
+      ...(dispatch.promptError ? { promptError: dispatch.promptError } : {}),
+      dispatchedAsCommand: dispatch.dispatchedAsCommand === true,
+      ...(reused ? { reused: true } : {}),
+    });
+    const compactDispatch = (dispatch) => ({
+      promptDispatched: dispatch.promptDispatched === true,
+      dispatchedAsCommand: dispatch.dispatchedAsCommand === true,
+      ...(dispatch.promptError ? { promptError: dispatch.promptError } : {}),
+    });
+    const ambiguousDispatch = (sessionID, action = 'dispatch-ambiguous') => {
+      throw new OpenChamberControlError('Session dispatch outcome is ambiguous and will not be replayed', 409, {
+        partial: true,
+        partialAction: action,
+        sessionId: sessionID,
+        directory,
+      });
+    };
+    const ambiguousState = (state, action = 'keyed-session-ambiguous') => {
+      throw new OpenChamberControlError('Keyed session outcome is ambiguous and will not be replayed', 409, {
+        partial: true,
+        partialAction: action,
+        ...(state.sessionID ? { sessionId: state.sessionID } : {}),
+        directory,
+      });
+    };
+    const verifyState = (state) => {
+      if (state.fingerprint !== fingerprint || state.directory !== directory) {
+        throw new OpenChamberControlError('Idempotency key was already used for a different request', 409);
+      }
+    };
+    const findGlobal = async () => {
+      const matches = await listKeyedSessions({ baseUrl, authHeaders, idempotencyKey });
+      if (matches.length > 1) throw new OpenChamberControlError('Multiple sessions use this idempotency key', 409);
+      return matches[0] || null;
+    };
+    const reconcileGlobal = async (state) => {
+      const session = await findGlobal();
+      if (!session) return null;
+      const record = sessionCreateRecord(session);
+      const sessionID = asNonEmptyString(session?.id);
+      if (!record || !sessionID || isArchivedSession(session)) return ambiguousDispatch(sessionID, 'keyed-session-ambiguous');
+      if (session?.directory !== directory || record.requestFingerprint !== fingerprint) {
+        throw new OpenChamberControlError('Idempotency key was already used for a different request', 409);
+      }
+      if (record.phase === 'dispatched' && isRecord(record.dispatchResult)) {
+        return { result: resultFor(sessionID, record.dispatchResult, true) };
+      }
+      if (record.phase !== 'created' || state.phase === 'claimed' && record.hasPrompt === true) {
+        return ambiguousDispatch(sessionID, 'keyed-session-ambiguous');
+      }
+      return { sessionID };
+    };
+    const dispatchCreated = async (state) => {
+      let dispatch = { model, agent, variant, promptDispatched: false, dispatchedAsCommand: false };
+      if (prompt) {
+        await validateRequestedSelection({ directory, requestedModel: model, requestedAgent: agent, requestedVariant: variant });
+        const dispatching = await claimStore.write({ ...state, phase: 'dispatching', updatedAt: Date.now() });
+        try {
+          dispatch = await dispatchPrompt({
+            client,
+            baseUrl,
+            authHeaders,
+            sessionID: state.sessionID,
+            directory,
+            prompt,
+            goalInput: { enabled: false, tokenBudget: null },
+            requestedModel: model,
+            requestedAgent: agent,
+            requestedVariant: variant,
+          });
+        } catch (error) {
+          await claimStore.write({ ...dispatching, phase: 'dispatch-unknown', updatedAt: Date.now() }).catch(() => undefined);
+          throw new OpenChamberControlError(error instanceof Error ? error.message : 'Session dispatch failed', Number(error?.statusCode) || 500, {
+            partial: true, partialAction: 'dispatch-unknown', sessionId: state.sessionID, directory,
+          });
+        }
+        if (!dispatch.promptDispatched) return ambiguousDispatch(state.sessionID, 'dispatch-accepted');
+      }
+      await claimStore.write({ ...state, phase: 'dispatched', updatedAt: Date.now(), dispatchResult: compactDispatch(dispatch) });
+      return resultFor(state.sessionID, dispatch);
+    };
+    const persistCreated = async (state, sessionID) => claimStore.write({
+      ...state,
+      ownerInstanceId: serviceInstanceId,
+      ownerPid: process.pid,
+      phase: 'created',
+      sessionID,
+      updatedAt: Date.now(),
+    });
+    const recoverVisible = async (state) => {
+      const global = await reconcileGlobal(state);
+      if (!global) return null;
+      if (global.result) return global;
+      return { state: await persistCreated(state, global.sessionID) };
+    };
+    const ownerIsLive = async (state) => {
+      if (state.ownerInstanceId === serviceInstanceId) return true;
+      return Boolean(await isOwnerProcessAlive(state.ownerPid));
+    };
+    const pendingState = (state) => ambiguousState(state, 'keyed-session-pending');
+    const takeOwnership = async (state) => claimStore.write({
+      ...state,
+      ownerInstanceId: serviceInstanceId,
+      ownerPid: process.pid,
+      updatedAt: Date.now(),
+    });
+    const resumeClaim = async (state, ownsClaim = false) => {
+      verifyState(state);
+      if (state.phase === 'dispatched' && isRecord(state.dispatchResult)) return resultFor(state.sessionID, state.dispatchResult, true);
+      if (state.phase === 'dispatching' || state.phase === 'dispatch-unknown') return ambiguousDispatch(state.sessionID);
+
+      const sameOwner = state.ownerInstanceId === serviceInstanceId;
+      if (!sameOwner && await ownerIsLive(state)) return pendingState(state);
+
+      if (state.phase === 'created' && state.sessionID) {
+        if (!sameOwner) {
+          const recovered = await reconcileGlobal(state);
+          if (recovered?.result) return recovered.result;
+          if (!recovered || recovered.sessionID !== state.sessionID) return pendingState(state);
+        }
+        const created = sameOwner ? state : await persistCreated(state, state.sessionID);
+        return dispatchCreated(created);
+      }
+      if (state.phase === 'creating') {
+        const recovered = await recoverVisible(state);
+        if (recovered?.result) return recovered.result;
+        if (recovered?.state) return dispatchCreated(recovered.state);
+        return ambiguousState(state, 'keyed-create-ambiguous');
+      }
+      if (state.phase === 'claimed') {
+        const recovered = await recoverVisible(state);
+        if (recovered?.result) return recovered.result;
+        if (recovered?.state) return dispatchCreated(recovered.state);
+        if (!sameOwner || !ownsClaim) state = await takeOwnership(state);
+        if (prompt) await validateRequestedSelection({ directory, requestedModel: model, requestedAgent: agent, requestedVariant: variant });
+        const creating = await claimStore.write({ ...state, phase: 'creating', updatedAt: Date.now() });
+        let sessionID;
+        try {
+          const metadataRecord = {
+            version: SESSION_CREATE_CLAIM_VERSION,
+            idempotencyKey,
+            requestFingerprint: fingerprint,
+            phase: 'created',
+            hasPrompt: Boolean(prompt),
+            createdAt: creating.createdAt,
+          };
+          sessionID = await createSession({
+            baseUrl,
+            authHeaders,
+            directory,
+            ...(title ? { title } : {}),
+            metadata: { openchamber: { [SESSION_CREATE_METADATA_KEY]: metadataRecord } },
+          });
+        } catch {
+          const recovered = await recoverVisible(creating);
+          if (recovered?.result) return recovered.result;
+          if (recovered?.state) return dispatchCreated(recovered.state);
+          return ambiguousState(creating, 'keyed-create-ambiguous');
+        }
+        return dispatchCreated(await persistCreated(creating, sessionID));
+      }
+      return pendingState(state);
+    };
+
+    const createdAt = Date.now();
+    const initialState = {
+      version: SESSION_CREATE_CLAIM_VERSION,
+      key: idempotencyKey,
+      fingerprint,
+      directory,
+      ownerInstanceId: serviceInstanceId,
+      ownerPid: process.pid,
+      phase: 'claimed',
+      createdAt,
+      updatedAt: createdAt,
+    };
+    const lock = await claimStore.acquireLock(idempotencyKey, serviceInstanceId, isOwnerProcessAlive);
+    if (!lock.acquired) return pendingState({});
+    try {
+      const claim = await claimStore.claim(initialState);
+      return await resumeClaim(claim.state, claim.owner);
+    } finally {
+      await lock.release();
+    }
+  };
+
   const create = async (payload = {}) => {
+    const suppliedKey = payload?.idempotencyKey;
+    const idempotencyKey = suppliedKey === undefined ? null : asNonEmptyString(suppliedKey);
+    if (suppliedKey !== undefined && (!idempotencyKey || idempotencyKey.length > 512)) {
+      throw new OpenChamberControlError('idempotencyKey must be a non-empty string of at most 512 characters', 400);
+    }
+    if (idempotencyKey && (Object.prototype.hasOwnProperty.call(payload, 'worktree') || Object.prototype.hasOwnProperty.call(payload, 'goal'))) {
+      throw new OpenChamberControlError('idempotencyKey requests cannot use worktree or goal', 400);
+    }
     const title = asNonEmptyString(payload.title);
     const prompt = asNonEmptyString(payload.prompt);
     const goalInput = resolveGoalInput(payload, prompt);
@@ -721,6 +1169,34 @@ export const createOpenChamberSessionService = (dependencies) => {
     });
     if (!resolvedDirectory.ok) {
       throw new OpenChamberControlError(resolvedDirectory.error, resolvedDirectory.status || 400);
+    }
+
+    if (idempotencyKey) {
+      const fingerprint = requestFingerprint({
+        directory: resolvedDirectory.directory,
+        title,
+        prompt,
+        model,
+        agent,
+        variant,
+      });
+      const inFlight = keyedCreates.get(idempotencyKey);
+      if (inFlight) {
+        if (inFlight.fingerprint !== fingerprint) {
+          throw new OpenChamberControlError('Idempotency key was already used for a different request', 409);
+        }
+        return inFlight.promise;
+      }
+      const promise = (async () => {
+        if (typeof waitForOpenCodeReady === 'function') await waitForOpenCodeReady(10_000, 250);
+        return createKeyed({ idempotencyKey, fingerprint, title, prompt, model, agent, variant, resolvedDirectory });
+      })();
+      keyedCreates.set(idempotencyKey, { fingerprint, promise });
+      try {
+        return await promise;
+      } finally {
+        if (keyedCreates.get(idempotencyKey)?.promise === promise) keyedCreates.delete(idempotencyKey);
+      }
     }
 
     const worktreeInput = resolveWorktreeInput(payload);
