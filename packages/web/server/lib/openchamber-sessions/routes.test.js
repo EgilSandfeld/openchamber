@@ -1,6 +1,10 @@
 import express from 'express';
+import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import request from 'supertest';
-import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const createWorktreeMock = vi.fn(async () => ({
   head: 'abc123',
@@ -21,6 +25,8 @@ const sessionUpdateMock = vi.fn(async ({ sessionID }) => ({ data: { id: sessionI
 
 let existingSessionMessages = [];
 let dispatchedUserMessageSeq = 0;
+const claimTestRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'openchamber-session-claims-'));
+let claimTestSequence = 0;
 
 // The service confirms a prompt landed by watching for a new user message, so
 // the default mock behaves like OpenCode recording each dispatched prompt.
@@ -71,6 +77,7 @@ globalThis.__openchamberCreateWorktreeMock = createWorktreeMock;
 globalThis.__openchamberGetWorktreeBootstrapStatusMock = getWorktreeBootstrapStatusMock;
 
 let registerOpenChamberSessionRoutes;
+let createSessionCreateClaimStore;
 
 vi.mock('@opencode-ai/sdk/v2', () => ({
   createOpencodeClient: () => ({
@@ -105,6 +112,7 @@ const createApp = (overrides = {}, options = {}) => {
     buildOpenCodeUrl: (route) => `http://opencode.test${route}`,
     getOpenCodeAuthHeaders: () => ({ Authorization: 'Bearer test' }),
     waitForOpenCodeReady: vi.fn(async () => undefined),
+    sessionCreateClaimDirectory: options.claimDirectory || path.join(claimTestRoot, String(++claimTestSequence)),
     ...overrides,
   });
   return { app, calls };
@@ -112,7 +120,7 @@ const createApp = (overrides = {}, options = {}) => {
 
 describe('openchamber session routes', () => {
   beforeAll(async () => {
-    ({ registerOpenChamberSessionRoutes } = await import('./routes.js'));
+    ({ registerOpenChamberSessionRoutes, createSessionCreateClaimStore } = await import('./routes.js'));
   });
 
   beforeEach(() => {
@@ -222,6 +230,10 @@ describe('openchamber session routes', () => {
     });
   });
 
+  afterAll(() => {
+    fs.rmSync(claimTestRoot, { recursive: true, force: true });
+  });
+
   it('creates a session for a directory', async () => {
     const originalFetch = globalThis.fetch;
     globalThis.fetch = vi.fn(async () => ({ ok: true, json: async () => ({ id: 'ses_123' }) }));
@@ -267,6 +279,746 @@ describe('openchamber session routes', () => {
           }),
         }),
       );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('creates a keyed session once, stores no raw prompt in metadata, and reuses its dispatch result', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'claim-payload-privacy');
+    const sessions = [];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      if (text.includes('/session/ses_keyed') && options.method === 'GET') return { ok: true, json: async () => sessions[0] };
+      if (text.includes('/session/ses_keyed') && options.method === 'PATCH') {
+        sessions[0].metadata = JSON.parse(options.body).metadata;
+        return { ok: true, json: async () => sessions[0] };
+      }
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        sessions.push({ id: 'ses_keyed', directory: '/repo/app', metadata: body.metadata });
+        return { ok: true, json: async () => ({ id: 'ses_keyed' }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp({}, { claimDirectory: claims });
+      const payload = { directory: '/repo/app', title: 'private title', prompt: 'secret prompt', model: 'openai/gpt-5.5', agent: 'build', variant: 'high', idempotencyKey: 'request-1' };
+      const first = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+      const retry = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(first.body).toMatchObject({ sessionId: 'ses_keyed', promptDispatched: true });
+      expect(retry.body).toMatchObject({ sessionId: 'ses_keyed', reused: true, promptDispatched: true });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+      expect(sessions[0].metadata.openchamber.sessionCreate).toMatchObject({ version: 2, idempotencyKey: 'request-1', phase: 'created', hasPrompt: true });
+      expect(JSON.stringify(sessions[0].metadata)).not.toContain('secret prompt');
+      const claim = fs.readFileSync(path.join(claims, fs.readdirSync(claims)[0]), 'utf8');
+      expect(claim).not.toContain('secret prompt');
+      expect(claim).not.toContain('private title');
+      expect(claim).not.toContain('openai/gpt-5.5');
+      expect(claim).not.toContain('"agent"');
+      expect(claim).not.toContain('"variant"');
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes('/session/ses_keyed') && options.method === 'PATCH')).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('creates and reuses a keyed session without a prompt', async () => {
+    const originalFetch = globalThis.fetch;
+    const sessions = [];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/session/ses_keyed_empty') && options.method === 'GET') return { ok: true, json: async () => sessions[0] };
+      if (text.includes('/session/ses_keyed_empty') && options.method === 'PATCH') {
+        sessions[0].metadata = JSON.parse(options.body).metadata;
+        return { ok: true, json: async () => sessions[0] };
+      }
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        sessions.push({ id: 'ses_keyed_empty', directory: '/repo/app', metadata: body.metadata });
+        return { ok: true, json: async () => ({ id: 'ses_keyed_empty' }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      const payload = { directory: '/repo/app', title: 'Keyed', idempotencyKey: 'request-empty' };
+      const first = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+      const retry = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(first.body).toMatchObject({ sessionId: 'ses_keyed_empty', promptDispatched: false });
+      expect(retry.body).toMatchObject({ sessionId: 'ses_keyed_empty', reused: true, promptDispatched: false });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+      expect(sessions[0].metadata.openchamber.sessionCreate).toMatchObject({ phase: 'created', hasPrompt: false });
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/experimental/session')).map(([url]) => String(url)))
+        .toEqual(expect.arrayContaining(['http://opencode.test/experimental/session?limit=10000&roots=true&archived=true']));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('coalesces concurrent keyed requests and rejects a changed fingerprint', async () => {
+    const originalFetch = globalThis.fetch;
+    let releaseCreate;
+    const created = new Promise((resolve) => { releaseCreate = resolve; });
+    const sessions = [];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, headers: new Headers(), json: async () => ({ data: sessions }) };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        await created;
+        sessions.push({
+          id: 'ses_concurrent',
+          directory: '/repo/app',
+          metadata: JSON.parse(options.body).metadata,
+        });
+        return { ok: true, json: async () => ({ id: 'ses_concurrent' }) };
+      }
+      if (text.includes('/session/ses_concurrent') && options.method === 'GET') return { ok: true, json: async () => sessions[0] };
+      if (text.includes('/session/ses_concurrent') && options.method === 'PATCH') return { ok: true, json: async () => ({}) };
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      const body = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'same-key' };
+      const one = request(app).post('/api/openchamber/sessions').send(body).then((response) => response);
+      const two = request(app).post('/api/openchamber/sessions').send(body).then((response) => response);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      const changed = await request(app).post('/api/openchamber/sessions').send({ ...body, prompt: 'Different' }).expect(409);
+      expect(changed.body.error).toMatch(/idempotency/i);
+      releaseCreate();
+      await Promise.all([one, two]);
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('shares a durable keyed claim across service instances and restarts', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'shared-service-claim');
+    const sessions = [];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        sessions.push({ id: 'ses_shared', directory: body.directory, metadata: body.metadata });
+        return { ok: true, json: async () => ({ id: 'ses_shared' }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'shared-key' };
+      const first = await request(createApp({}, { claimDirectory: claims }).app).post('/api/openchamber/sessions').send(payload).expect(200);
+      const restarted = await request(createApp({}, { claimDirectory: claims }).app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(first.body).toMatchObject({ sessionId: 'ses_shared', promptDispatched: true });
+      expect(restarted.body).toMatchObject({ sessionId: 'ses_shared', reused: true, promptDispatched: true });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('rejects a durable keyed claim from a different directory', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'different-directory-claim');
+    const sessions = [];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        sessions.push({ id: 'ses_directory', directory: body.directory, metadata: body.metadata });
+        return { ok: true, json: async () => ({ id: 'ses_directory' }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      await request(createApp({}, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send({ directory: '/repo/one', idempotencyKey: 'directory-key' }).expect(200);
+      await request(createApp({}, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send({ directory: '/repo/two', idempotencyKey: 'directory-key' }).expect(409, { error: 'Idempotency key was already used for a different request' });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('dispatches a successful keyed create without waiting for global-list visibility', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'ambiguous-visibility-claim');
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      if (String(url).includes('/experimental/session')) return { ok: true, json: async () => ({ data: [] }) };
+      if (String(url).includes('/session?directory') && options.method === 'POST') return { ok: true, json: async () => ({ id: 'ses_hidden' }) };
+      if (String(url).includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'hidden-key' };
+      const first = await request(createApp({}, { claimDirectory: claims }).app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(first.body).toMatchObject({ sessionId: 'ses_hidden', promptDispatched: true });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('recovers a delayed visible ambiguous create for the same service without creating or dispatching twice', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'delayed-visible-recovery');
+    const sessions = [];
+    let metadata;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        metadata = JSON.parse(options.body).metadata;
+        throw new Error('connection dropped after create');
+      }
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'delayed-key' };
+      const { app } = createApp({ serviceInstanceId: 'same-service' }, { claimDirectory: claims });
+      await request(app).post('/api/openchamber/sessions').send(payload).expect(409);
+      sessions.push({ id: 'ses_delayed', directory: '/repo/app', metadata });
+      const recovered = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(recovered.body).toMatchObject({ sessionId: 'ses_delayed', promptDispatched: true });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('does not let a second live service create or dispatch claimed, creating, or created claims', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url) => selectionInputResponse(url));
+    globalThis.fetch = fetchMock;
+    try {
+      const key = 'live-owner-key';
+      const directory = '/repo/app';
+      const fingerprint = createHash('sha256').update(JSON.stringify({
+        directory, title: null, prompt: 'Run', model: 'openai/gpt-5.5', agent: null, variant: null, goal: false, goalTokenBudget: null,
+      })).digest('hex');
+      for (const phase of ['claimed', 'creating', 'created']) {
+        const claims = path.join(claimTestRoot, `live-owner-${phase}`);
+        fs.mkdirSync(claims, { recursive: true });
+        fs.writeFileSync(path.join(claims, `${createHash('sha256').update(key).digest('hex')}.json`), JSON.stringify({
+          version: 2,
+          key,
+          fingerprint,
+          directory,
+          ownerInstanceId: 'owner-service',
+          ownerPid: 12345,
+          phase,
+          ...(phase === 'created' ? { sessionID: 'ses_owned' } : {}),
+          createdAt: 1,
+          updatedAt: 1,
+        }));
+        await request(createApp({ serviceInstanceId: `other-${phase}`, isOwnerProcessAlive: () => true }, { claimDirectory: claims }).app)
+          .post('/api/openchamber/sessions').send({ directory, prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key }).expect(409);
+      }
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toBe(false);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('blocks another service while a live keyed request lock exists', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'live-request-lock');
+    const key = 'live-lock-key';
+    fs.mkdirSync(claims, { recursive: true });
+    fs.writeFileSync(path.join(claims, `${createHash('sha256').update(key).digest('hex')}.lock.json`), JSON.stringify({
+      token: 'live-token', ownerInstanceId: 'live-service', ownerPid: process.pid, createdAt: 1, updatedAt: 1,
+    }));
+    const fetchMock = vi.fn(async (url) => selectionInputResponse(url));
+    globalThis.fetch = fetchMock;
+    try {
+      const response = await request(createApp({ serviceInstanceId: 'other-service' }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send({ directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key }).expect(409);
+
+      expect(response.body).toMatchObject({ partial: true, partialAction: 'keyed-session-pending' });
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toBe(false);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('atomically takes over a dead claimed state and creates exactly one session', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'dead-claimed-takeover');
+    const key = 'dead-claimed-key';
+    const directory = '/repo/app';
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      directory, title: null, prompt: 'Run', model: 'openai/gpt-5.5', agent: null, variant: null, goal: false, goalTokenBudget: null,
+    })).digest('hex');
+    fs.mkdirSync(claims, { recursive: true });
+    fs.writeFileSync(path.join(claims, `${createHash('sha256').update(key).digest('hex')}.json`), JSON.stringify({
+      version: 2, key, fingerprint, directory, ownerInstanceId: 'dead-service', ownerPid: 12345, phase: 'claimed', createdAt: 1, updatedAt: 1,
+    }));
+    const sessions = [];
+    let releaseCreate;
+    const createStarted = new Promise((resolve) => { releaseCreate = resolve; });
+    let notifyCreateStarted;
+    const createIsBlocked = new Promise((resolve) => { notifyCreateStarted = resolve; });
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        notifyCreateStarted();
+        await createStarted;
+        const metadata = JSON.parse(options.body).metadata;
+        sessions.push({ id: 'ses_claimed', directory, metadata });
+        return { ok: true, json: async () => ({ id: 'ses_claimed' }) };
+      }
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const payload = { directory, prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key };
+      const first = request(createApp({ serviceInstanceId: 'takeover-one', isOwnerProcessAlive: () => false }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).then((response) => response);
+      await createIsBlocked;
+      const second = await request(createApp({ serviceInstanceId: 'takeover-two', isOwnerProcessAlive: () => false }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).expect(409);
+      releaseCreate();
+      const firstResponse = await first;
+
+      expect(firstResponse.status).toBe(200);
+      expect(firstResponse.body).toMatchObject({ sessionId: 'ses_claimed', promptDispatched: true });
+      expect(second.body).toMatchObject({ partialAction: 'keyed-session-pending' });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('allows one winner to remove a stale keyed request lock', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'stale-request-lock');
+    const key = 'stale-lock-key';
+    fs.mkdirSync(claims, { recursive: true });
+    fs.writeFileSync(path.join(claims, `${createHash('sha256').update(key).digest('hex')}.lock.json`), JSON.stringify({
+      token: 'stale-token', ownerInstanceId: 'dead-service', ownerPid: 12345, createdAt: 1, updatedAt: 1,
+    }));
+    let releaseCreate;
+    const createStarted = new Promise((resolve) => { releaseCreate = resolve; });
+    let notifyCreateStarted;
+    const createIsBlocked = new Promise((resolve) => { notifyCreateStarted = resolve; });
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: [] }) };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        notifyCreateStarted();
+        await createStarted;
+        return { ok: true, json: async () => ({ id: 'ses_stale_lock' }) };
+      }
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key };
+      const first = request(createApp({ serviceInstanceId: 'stale-one', isOwnerProcessAlive: () => false }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).then((response) => response);
+      await createIsBlocked;
+      await request(createApp({ serviceInstanceId: 'stale-two', isOwnerProcessAlive: () => false }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).expect(409);
+      releaseCreate();
+      expect((await first).status).toBe(200);
+
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fs.existsSync(path.join(claims, `${createHash('sha256').update(key).digest('hex')}.lock.json`))).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('serializes simultaneous stale-lock takeovers without deleting the winner lock', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'simultaneous-stale-lock-takeover');
+    const key = 'simultaneous-stale-lock-key';
+    const primary = path.join(claims, `${createHash('sha256').update(key).digest('hex')}.lock.json`);
+    fs.mkdirSync(claims, { recursive: true });
+    fs.writeFileSync(primary, JSON.stringify({
+      token: 'stale-token', ownerInstanceId: 'dead-service', ownerPid: 12345, createdAt: 1, updatedAt: 1,
+    }));
+    let notifyStaleReads;
+    const staleReadsObserved = new Promise((resolve) => { notifyStaleReads = resolve; });
+    let releaseStaleReads;
+    const staleReadsReleased = new Promise((resolve) => { releaseStaleReads = resolve; });
+    let staleReads = 0;
+    const primaryUnlinks = [];
+    const fsPromises = {
+      mkdir: (...args) => fs.promises.mkdir(...args),
+      writeFile: (...args) => fs.promises.writeFile(...args),
+      rename: (...args) => fs.promises.rename(...args),
+      unlink: async (target, ...args) => {
+        if (target === primary) primaryUnlinks.push(target);
+        return fs.promises.unlink(target, ...args);
+      },
+      readFile: async (target, ...args) => {
+        const value = await fs.promises.readFile(target, ...args);
+        if (target === primary && ++staleReads <= 2) {
+          if (staleReads === 2) notifyStaleReads();
+          await staleReadsReleased;
+        }
+        return value;
+      },
+    };
+    const claimStore = createSessionCreateClaimStore({ directory: claims, fsPromises });
+    let releaseCreate;
+    const createStarted = new Promise((resolve) => { releaseCreate = resolve; });
+    let notifyCreateStarted;
+    const createIsBlocked = new Promise((resolve) => { notifyCreateStarted = resolve; });
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: [] }) };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        notifyCreateStarted();
+        await createStarted;
+        return { ok: true, json: async () => ({ id: 'ses_simultaneous_stale_lock' }) };
+      }
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key };
+      const first = request(createApp({ serviceInstanceId: 'takeover-one', isOwnerProcessAlive: () => false, sessionCreateClaimStore: claimStore }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).then((response) => response);
+      const second = request(createApp({ serviceInstanceId: 'takeover-two', isOwnerProcessAlive: () => false, sessionCreateClaimStore: claimStore }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).then((response) => response);
+      await staleReadsObserved;
+      releaseStaleReads();
+      await createIsBlocked;
+
+      expect(JSON.parse(fs.readFileSync(primary, 'utf8')).token).not.toBe('stale-token');
+      expect(primaryUnlinks).toEqual([primary]);
+
+      releaseCreate();
+      const responses = await Promise.all([first, second]);
+      expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('dispatches at most once for concurrent dead-owner created claim takeovers', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'dead-created-dispatch-takeover');
+    const key = 'dead-created-key';
+    const directory = '/repo/app';
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      directory, title: null, prompt: 'Run', model: 'openai/gpt-5.5', agent: null, variant: null, goal: false, goalTokenBudget: null,
+    })).digest('hex');
+    fs.mkdirSync(claims, { recursive: true });
+    fs.writeFileSync(path.join(claims, `${createHash('sha256').update(key).digest('hex')}.json`), JSON.stringify({
+      version: 2, key, fingerprint, directory, ownerInstanceId: 'dead-service', ownerPid: 12345, phase: 'created', sessionID: 'ses_created', createdAt: 1, updatedAt: 1,
+    }));
+    const sessions = [{
+      id: 'ses_created', directory,
+      metadata: { openchamber: { sessionCreate: { version: 2, idempotencyKey: key, requestFingerprint: fingerprint, phase: 'created', hasPrompt: true } } },
+    }];
+    let releaseDispatch;
+    const dispatchStarted = new Promise((resolve) => { releaseDispatch = resolve; });
+    let notifyDispatchStarted;
+    const dispatchIsBlocked = new Promise((resolve) => { notifyDispatchStarted = resolve; });
+    const fetchMock = vi.fn(async (url) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) {
+        notifyDispatchStarted();
+        await dispatchStarted;
+        return { ok: true, text: async () => '' };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const payload = { directory, prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key };
+      const first = request(createApp({ serviceInstanceId: 'dispatch-one', isOwnerProcessAlive: () => false }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).then((response) => response);
+      await dispatchIsBlocked;
+      await request(createApp({ serviceInstanceId: 'dispatch-two', isOwnerProcessAlive: () => false }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send(payload).expect(409);
+      releaseDispatch();
+      expect((await first).status).toBe(200);
+
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('lets a dead owner recover exactly one globally visible creating claim', async () => {
+    const originalFetch = globalThis.fetch;
+    const claims = path.join(claimTestRoot, 'dead-owner-recovery');
+    const key = 'dead-owner-key';
+    const directory = '/repo/app';
+    const fingerprint = createHash('sha256').update(JSON.stringify({
+      directory, title: null, prompt: 'Run', model: 'openai/gpt-5.5', agent: null, variant: null, goal: false, goalTokenBudget: null,
+    })).digest('hex');
+    fs.mkdirSync(claims, { recursive: true });
+    fs.writeFileSync(path.join(claims, `${createHash('sha256').update(key).digest('hex')}.json`), JSON.stringify({
+      version: 2,
+      key,
+      fingerprint,
+      directory,
+      ownerInstanceId: 'dead-service',
+      ownerPid: 12345,
+      phase: 'creating',
+      createdAt: 1,
+      updatedAt: 1,
+    }));
+    const sessions = [{
+      id: 'ses_recovered',
+      directory,
+      metadata: { openchamber: { sessionCreate: { version: 2, idempotencyKey: key, requestFingerprint: fingerprint, phase: 'created', hasPrompt: true } } },
+    }];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const response = await request(createApp({ serviceInstanceId: 'recovery-service', isOwnerProcessAlive: () => false }, { claimDirectory: claims }).app)
+        .post('/api/openchamber/sessions').send({ directory, prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: key }).expect(200);
+
+      expect(response.body).toMatchObject({ sessionId: 'ses_recovered', promptDispatched: true });
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toBe(false);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('fails closed without dispatching duplicate, dispatching, or ambiguous keyed creations', async () => {
+    const originalFetch = globalThis.fetch;
+    const tagged = (id, phase) => ({ id, directory: '/repo/app', metadata: { openchamber: { sessionCreate: { version: 1, idempotencyKey: 'key', requestFingerprint: 'different', phase } } } });
+    const fetchMock = vi.fn(async (url) => {
+      if (String(url).includes('/experimental/session')) return { ok: true, json: async () => ({ data: [tagged('ses_a', 'dispatching'), tagged('ses_b', 'dispatching')] }) };
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      await request(app).post('/api/openchamber/sessions').send({ directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'key' }).expect(409);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('fails closed on a paginated keyed-session lookup without creating or dispatching', async () => {
+    const originalFetch = globalThis.fetch;
+    const fetchMock = vi.fn(async (url) => {
+      if (String(url).includes('/experimental/session')) {
+        return { ok: true, headers: new Headers({ 'x-next-cursor': 'next-page' }), json: async () => ({ data: [] }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      await request(app).post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'cursor-key' })
+        .expect(500, { error: 'Unable to prove keyed session uniqueness' });
+
+      expect(fetchMock.mock.calls.some(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toBe(false);
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('never replays a keyed dispatch-unknown claim', async () => {
+    const originalFetch = globalThis.fetch;
+    const sessions = [];
+    let rejectDispatch = true;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) return rejectDispatch
+        ? { ok: false, status: 500, text: async () => 'dispatch failed' }
+        : { ok: true, text: async () => '' };
+      if (text.includes('/session/ses_phase') && options.method === 'GET') return { ok: true, json: async () => sessions[0] };
+      if (text.includes('/session/ses_phase') && options.method === 'PATCH') {
+        sessions[0].metadata = JSON.parse(options.body).metadata;
+        return { ok: true, json: async () => sessions[0] };
+      }
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        sessions.push({ id: 'ses_phase', directory: '/repo/app', metadata: JSON.parse(options.body).metadata });
+        return { ok: true, json: async () => ({ id: 'ses_phase' }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'phase-key' };
+      await request(app).post('/api/openchamber/sessions').send(payload).expect(500);
+      const promptCalls = () => fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async')).length;
+      rejectDispatch = false;
+      const response = await request(app).post('/api/openchamber/sessions').send(payload).expect(409);
+      expect(response.body).toMatchObject({ partial: true, sessionId: 'ses_phase', directory: '/repo/app' });
+      expect(promptCalls()).toBe(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('does not PATCH keyed metadata after creation', async () => {
+    const originalFetch = globalThis.fetch;
+    const sessions = [];
+    let metadataPatches = 0;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      if (text.includes('/session/ses_metadata') && options.method === 'GET') return { ok: true, json: async () => sessions[0] };
+      if (text.includes('/session/ses_metadata') && options.method === 'PATCH') {
+        metadataPatches += 1;
+        if (metadataPatches === 2) return { ok: false, status: 500, json: async () => ({}) };
+        sessions[0].metadata = JSON.parse(options.body).metadata;
+        return { ok: true, json: async () => sessions[0] };
+      }
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        sessions.push({ id: 'ses_metadata', directory: '/repo/app', metadata: body.metadata });
+        return { ok: true, json: async () => ({ id: 'ses_metadata' }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'metadata-key' };
+      const first = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+      const retry = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(first.body).toMatchObject({ sessionId: 'ses_metadata', promptDispatched: true });
+      expect(retry.body).toMatchObject({ sessionId: 'ses_metadata', reused: true, promptDispatched: true });
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
+      expect(metadataPatches).toBe(0);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('returns a dispatched keyed session without selection discovery', async () => {
+    const originalFetch = globalThis.fetch;
+    const sessions = [];
+    let rejectSelectionLookup = false;
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      if (text.includes('/session/ses_dispatched') && options.method === 'GET') return { ok: true, json: async () => sessions[0] };
+      if (text.includes('/session/ses_dispatched') && options.method === 'PATCH') {
+        sessions[0].metadata = JSON.parse(options.body).metadata;
+        return { ok: true, json: async () => sessions[0] };
+      }
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        sessions.push({ id: 'ses_dispatched', directory: '/repo/app', metadata: body.metadata });
+        return { ok: true, json: async () => ({ id: 'ses_dispatched' }) };
+      }
+      if (rejectSelectionLookup && (text.includes('/config/providers') || text.includes('/agent'))) {
+        return { ok: false, status: 503, json: async () => ({}) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      const payload = { directory: '/repo/app', prompt: 'Run', model: 'openai/gpt-5.5', idempotencyKey: 'dispatched-key' };
+      await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+      const selectionCalls = fetchMock.mock.calls.length;
+      rejectSelectionLookup = true;
+      const retry = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(retry.body).toMatchObject({ sessionId: 'ses_dispatched', reused: true, promptDispatched: true });
+      expect(fetchMock.mock.calls.slice(selectionCalls).some(([url]) => String(url).includes('/config/providers') || String(url).includes('/agent'))).toBe(false);
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('fails closed when an ambiguous keyed create reconciles to an archived session', async () => {
+    const originalFetch = globalThis.fetch;
+    let listCalls = 0;
+    let fingerprint = '';
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) {
+        listCalls += 1;
+        const sessions = listCalls === 1 ? [] : [{
+          id: 'ses_recovered',
+          directory: '/repo/app',
+          time: { archived: 1 },
+          metadata: {
+            openchamber: {
+              sessionCreate: {
+                version: 1,
+                idempotencyKey: 'recover',
+                requestFingerprint: fingerprint,
+                phase: 'dispatched',
+                dispatchResult: { promptDispatched: false, dispatchedAsCommand: false },
+              },
+            },
+          },
+        }];
+        return { ok: true, json: async () => ({ data: sessions }) };
+      }
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        fingerprint = JSON.parse(options.body).metadata.openchamber.sessionCreate.requestFingerprint;
+        throw new Error('connection dropped');
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app } = createApp();
+      const response = await request(app).post('/api/openchamber/sessions').send({ directory: '/repo/app', idempotencyKey: 'recover' }).expect(409);
+      expect(response.body).toMatchObject({ partial: true, sessionId: 'ses_recovered', directory: '/repo/app' });
+      expect(fetchMock.mock.calls.filter(([url, options]) => String(url).includes('/session?directory') && options.method === 'POST')).toHaveLength(1);
     } finally {
       globalThis.fetch = originalFetch;
     }
