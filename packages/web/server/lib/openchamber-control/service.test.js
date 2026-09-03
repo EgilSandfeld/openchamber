@@ -14,6 +14,8 @@ const createService = (overrides = {}) => {
     create: vi.fn(async () => ({ sessionId: 'ses_1', directory: '/repo', promptDispatched: false })),
     send: vi.fn(),
     fork: vi.fn(),
+    getDispatchState: vi.fn(() => null),
+    waitForDispatch: vi.fn(async () => ({ promptDispatched: true, dispatchedAsCommand: false })),
   };
   const scheduledTaskService = {
     status: vi.fn(async () => ({ enabledScheduledTasksCount: 0 })),
@@ -141,7 +143,9 @@ describe('OpenChamber control service', () => {
     sessionService.create.mockResolvedValue({
       sessionId: 'ses_1',
       directory: '/repo',
-      promptDispatched: true,
+      promptAccepted: true,
+      promptDispatched: false,
+      promptDispatchState: 'queued',
       baselineAssistantMessageId: 'msg_old',
     });
     client.session.status.mockResolvedValue({ data: { ses_1: { type: 'idle' } } });
@@ -161,6 +165,39 @@ describe('OpenChamber control service', () => {
       lastAssistantMessage: expect.objectContaining({ id: 'msg_new', text: 'done' }),
     }));
     expect(client.session.status).toHaveBeenCalledTimes(2);
+    expect(sessionService.waitForDispatch).toHaveBeenCalledWith('ses_1');
+  });
+
+  it('applies the wait timeout while initial prompt dispatch is still pending', async () => {
+    vi.useFakeTimers();
+    try {
+      const { service, sessionService } = createService();
+      sessionService.create.mockResolvedValue({
+        sessionId: 'ses_1', directory: '/repo', promptAccepted: true, promptDispatchState: 'queued',
+      });
+      sessionService.waitForDispatch.mockImplementation(() => new Promise(() => {}));
+
+      const pending = service.execute('session.create', { directory: '/repo', prompt: 'work', wait: true, timeout: 1 });
+      const rejection = expect(pending).rejects.toThrow('Session did not become idle within 1 seconds');
+      await vi.advanceTimersByTimeAsync(1_000);
+      await rejection;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('applies cancellation while initial prompt dispatch is still pending', async () => {
+    const { service, sessionService } = createService();
+    sessionService.create.mockResolvedValue({
+      sessionId: 'ses_1', directory: '/repo', promptAccepted: true, promptDispatchState: 'queued',
+    });
+    sessionService.waitForDispatch.mockImplementation(() => new Promise(() => {}));
+    const controller = new AbortController();
+    const pending = service.execute('session.create', { directory: '/repo', prompt: 'work', wait: true }, undefined, { signal: controller.signal });
+    const rejection = expect(pending).rejects.toThrow('OpenChamber action was cancelled');
+    await Promise.resolve();
+    controller.abort();
+    await rejection;
   });
 
   it('filters archived sessions and adds directory-scoped statuses', async () => {
@@ -182,6 +219,23 @@ describe('OpenChamber control service', () => {
       limit: 10,
       directory: null,
       archived: 'excluded',
+    });
+  });
+
+  it('includes the in-process initial prompt dispatch state in session status', async () => {
+    const { service, client, sessionService } = createService();
+    client.session.status.mockResolvedValue({ data: { ses_1: { type: 'idle' } } });
+    sessionService.getDispatchState.mockReturnValue({
+      state: 'failed',
+      failure: { code: 'initial-prompt-dispatch-failed', message: 'Initial prompt dispatch failed' },
+    });
+
+    await expect(service.execute('session.status', { sessionId: 'ses_1', directory: '/repo' })).resolves.toEqual({
+      sessionId: 'ses_1',
+      directory: '/repo',
+      sessionStatus: { type: 'idle' },
+      promptDispatchState: 'failed',
+      promptDispatchFailure: { code: 'initial-prompt-dispatch-failed', message: 'Initial prompt dispatch failed' },
     });
   });
 

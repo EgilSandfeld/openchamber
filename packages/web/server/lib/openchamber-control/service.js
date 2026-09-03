@@ -240,6 +240,32 @@ export const createOpenChamberControlService = (dependencies) => {
     }
   };
 
+  const waitForDispatch = async ({ sessionID, deadline, signal, timeoutMs }) => {
+    if (signal?.aborted) throw new OpenChamberControlError('OpenChamber action was cancelled', 499);
+    const dispatch = sessionService.waitForDispatch(sessionID);
+    if (!dispatch) throw new OpenChamberControlError('Initial prompt dispatch failed', 500);
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      throw new OpenChamberControlError(`Session did not become idle within ${Math.ceil(timeoutMs / 1000)} seconds`, 500);
+    }
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer;
+      const onAbort = () => finish(new OpenChamberControlError('OpenChamber action was cancelled', 499));
+      const finish = (error, result) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        if (error) reject(error);
+        else resolve(result);
+      };
+      timer = setTimeout(() => finish(new OpenChamberControlError(`Session did not become idle within ${Math.ceil(timeoutMs / 1000)} seconds`, 500)), remaining);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      Promise.resolve(dispatch).then((result) => finish(null, result), () => finish(new OpenChamberControlError('Initial prompt dispatch failed', 500)));
+    });
+  };
+
   const executeSessionAction = async (action, input, contextDirectory, signal) => {
     if (input.timeout !== undefined && input.wait !== true) throw new OpenChamberControlError('timeout requires wait', 400);
     if (input.lastAssistant === true && input.wait !== true) throw new OpenChamberControlError('lastAssistant requires wait', 400);
@@ -263,6 +289,8 @@ export const createOpenChamberControlService = (dependencies) => {
       ...(asNonEmptyString(input.messageId) ? { messageId: input.messageId.trim() } : {}),
     };
     const sessionID = asNonEmptyString(input.sessionId);
+    const timeoutMs = input.wait === true ? normalizeWaitTimeoutMs(input.timeout) : null;
+    const deadline = timeoutMs === null ? null : now() + timeoutMs;
     const startedAt = now();
     let result;
     if (action === 'session.create') {
@@ -280,12 +308,20 @@ export const createOpenChamberControlService = (dependencies) => {
       delete publicResult.baselineAssistantMessageId;
       return publicResult;
     }
+    if (result.promptAccepted === true && typeof sessionService.waitForDispatch === 'function') {
+      const dispatch = await waitForDispatch({ sessionID: result.sessionId, deadline, signal, timeoutMs });
+      result = { ...result, ...dispatch, promptDispatchState: 'dispatched' };
+    }
+    const remaining = deadline - now();
+    if (remaining <= 0) {
+      throw new OpenChamberControlError(`Session did not become idle within ${Math.ceil(timeoutMs / 1000)} seconds`, 500);
+    }
     const client = await getClient();
     const status = await waitForIdle({
       client,
       sessionID: result.sessionId,
       directory: result.directory,
-      timeoutMs: normalizeWaitTimeoutMs(input.timeout),
+      timeoutMs: remaining,
       requireActivity: result.promptDispatched === true,
       baselineMessageID: result.baselineAssistantMessageId,
       startedAt,
@@ -372,7 +408,14 @@ export const createOpenChamberControlService = (dependencies) => {
         if (!sessionID) throw new OpenChamberControlError('sessionId is required', 400);
         if (!directory) throw new OpenChamberControlError('directory is required', 400);
         if (action === 'session.status') {
-          return { sessionId: sessionID, directory, sessionStatus: await sessionStatus(client, sessionID, directory) };
+          const promptDispatch = sessionService.getDispatchState?.(sessionID) || null;
+          return {
+            sessionId: sessionID,
+            directory,
+            sessionStatus: await sessionStatus(client, sessionID, directory),
+            promptDispatchState: promptDispatch?.state || null,
+            ...(promptDispatch?.failure ? { promptDispatchFailure: promptDispatch.failure } : {}),
+          };
         }
         if (action === 'session.messages') {
           if (input.timeout !== undefined && input.wait !== true) throw new OpenChamberControlError('timeout requires wait', 400);

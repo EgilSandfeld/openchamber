@@ -43,4 +43,25 @@ describe('OpenChamber control route', () => {
       directory: '/repo',
     });
   });
+
+  it('returns dispatch status supplied by the control service', async () => {
+    const execute = vi.fn(async () => ({
+      sessionId: 'ses_1',
+      directory: '/repo',
+      sessionStatus: { type: 'idle' },
+      promptDispatchState: 'failed',
+      promptDispatchFailure: { code: 'initial-prompt-dispatch-failed', message: 'Initial prompt dispatch failed' },
+    }));
+
+    await request(createApp(execute))
+      .post('/api/openchamber/control')
+      .send({ action: 'session.status', input: { sessionId: 'ses_1', directory: '/repo' } })
+      .expect(200, {
+        sessionId: 'ses_1',
+        directory: '/repo',
+        sessionStatus: { type: 'idle' },
+        promptDispatchState: 'failed',
+        promptDispatchFailure: { code: 'initial-prompt-dispatch-failed', message: 'Initial prompt dispatch failed' },
+      });
+  });
 });

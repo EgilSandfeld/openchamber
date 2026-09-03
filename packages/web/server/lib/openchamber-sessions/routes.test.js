@@ -15,6 +15,7 @@ const sessionCommandMock = vi.fn(async () => ({ data: {} }));
 const commandListMock = vi.fn(async () => ({ data: [] }));
 globalThis.__openchamberCreateWorktreeMock = createWorktreeMock;
 
+let createOpenChamberSessionService;
 let registerOpenChamberSessionRoutes;
 
 vi.mock('@opencode-ai/sdk/v2', () => ({
@@ -41,7 +42,7 @@ const createApp = (overrides = {}, options = {}) => {
     app.use(express.json());
   }
   const calls = [];
-  registerOpenChamberSessionRoutes(app, {
+  const dependencies = {
     readSettingsFromDiskMigrated: async () => ({ projects: [{ id: 'proj_1', path: '/repo/app' }] }),
     sanitizeProjects: (projects) => projects,
     validateDirectoryPath: async (directory) => ({ ok: true, directory }),
@@ -49,13 +50,15 @@ const createApp = (overrides = {}, options = {}) => {
     getOpenCodeAuthHeaders: () => ({ Authorization: 'Bearer test' }),
     waitForOpenCodeReady: vi.fn(async () => undefined),
     ...overrides,
-  });
-  return { app, calls };
+  };
+  const sessionService = dependencies.sessionService || createOpenChamberSessionService(dependencies);
+  registerOpenChamberSessionRoutes(app, { ...dependencies, sessionService });
+  return { app, calls, sessionService };
 };
 
 describe('openchamber session routes', () => {
   beforeAll(async () => {
-    ({ registerOpenChamberSessionRoutes } = await import('./routes.js'));
+    ({ createOpenChamberSessionService, registerOpenChamberSessionRoutes } = await import('./routes.js'));
   });
 
   beforeEach(() => {
@@ -78,7 +81,7 @@ describe('openchamber session routes', () => {
       const response = await request(app)
         .post('/api/openchamber/sessions')
         .send({ directory: '/repo/app', title: 'Side task' })
-        .expect(200);
+        .expect(202);
 
       expect(response.body.sessionId).toBeTruthy();
       expect(response.body.sessionId).toBe('ses_123');
@@ -105,7 +108,7 @@ describe('openchamber session routes', () => {
       const response = await request(app)
         .post('/api/openchamber/sessions')
         .send({ directory: '/repo/app' })
-        .expect(200);
+        .expect(202);
 
       expect(response.body.sessionId).toBe('ses_123');
       expect(response.body.directory).toBe('/repo/app');
@@ -123,7 +126,7 @@ describe('openchamber session routes', () => {
       await request(app)
         .post('/api/openchamber/sessions')
         .send({ directory: '/repo/app', title: 'Side task' })
-        .expect(200);
+        .expect(202);
 
       expect(emitSessionCreatedEvent).toHaveBeenCalledWith(expect.objectContaining({
         sessionID: 'ses_123',
@@ -137,15 +140,17 @@ describe('openchamber session routes', () => {
     }
   });
 
-  it('resolves default model and agent when prompt omits them', async () => {
+  it('returns before omitted-agent default preparation and dispatch complete', async () => {
     const originalFetch = globalThis.fetch;
+    let resolveProviders;
+    const providers = new Promise((resolve) => { resolveProviders = resolve; });
     const fetchMock = vi.fn(async (url) => {
       const text = String(url);
       if (text.includes('/prompt_async')) {
         return { ok: true, text: async () => '' };
       }
       if (text.includes('/config/providers')) {
-        return { ok: true, json: async () => ({ providers: [{ id: 'openai', models: { 'gpt-5.5': { id: 'gpt-5.5' } } }] }) };
+        return providers;
       }
       if (text.includes('/agent')) {
         return { ok: true, json: async () => [{ name: 'build', mode: 'primary' }] };
@@ -167,19 +172,73 @@ describe('openchamber session routes', () => {
       const response = await request(app)
         .post('/api/openchamber/sessions')
         .send({ directory: '/repo/app', prompt: 'Run this' })
-        .expect(200);
+        .expect(202);
 
-      expect(response.body.model).toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
-      expect(response.body.agent).toBe('build');
+      expect(response.body).toMatchObject({ promptAccepted: true, promptDispatchState: 'queued', promptDispatched: false });
+      expect(response.body).not.toHaveProperty('model');
+      expect(response.body).not.toHaveProperty('agent');
       expect(fetchMock).toHaveBeenCalledWith(
         'http://opencode.test/config/providers?directory=%2Frepo%2Fapp',
         expect.any(Object),
       );
+      expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(false);
+      resolveProviders({ ok: true, json: async () => ({ providers: [{ id: 'openai', models: { 'gpt-5.5': { id: 'gpt-5.5' } } }] }) });
+      await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(true));
       const promptCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/prompt_async'));
       expect(JSON.parse(promptCall?.[1]?.body)).toMatchObject({
         model: { providerID: 'openai', modelID: 'gpt-5.5' },
         agent: 'build',
       });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('bounds retained dispatch status and removes terminal state after its TTL', async () => {
+    const originalFetch = globalThis.fetch;
+    let sessionNumber = 0;
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/prompt_async')) return { ok: true, text: async () => '' };
+      return { ok: true, json: async () => ({ id: `ses_${++sessionNumber}` }) };
+    });
+    try {
+      const { sessionService } = createApp({ maxDispatchEntries: 1, dispatchStatusTtlMs: 50 });
+      const first = await sessionService.create({ directory: '/repo/app', prompt: 'First', model: 'openai/gpt-5.5' });
+      await vi.waitFor(() => expect(sessionService.getDispatchState(first.sessionId)).toEqual({ state: 'dispatched' }));
+      const second = await sessionService.create({ directory: '/repo/app', prompt: 'Second', model: 'openai/gpt-5.5' });
+      await vi.waitFor(() => expect(sessionService.getDispatchState(second.sessionId)).toEqual({ state: 'dispatched' }));
+      expect(sessionService.getDispatchState(first.sessionId)).toBeNull();
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      expect(sessionService.getDispatchState(second.sessionId)).toBeNull();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('does not evict active dispatch status at capacity', async () => {
+    const originalFetch = globalThis.fetch;
+    let sessionNumber = 0;
+    const pendingPrompts = [];
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/prompt_async')) {
+        return new Promise((resolve) => pendingPrompts.push(resolve));
+      }
+      return { ok: true, json: async () => ({ id: `ses_${++sessionNumber}` }) };
+    });
+    try {
+      const { sessionService } = createApp({ maxDispatchEntries: 1 });
+      const first = await sessionService.create({ directory: '/repo/app', prompt: 'First', model: 'openai/gpt-5.5' });
+      await vi.waitFor(() => expect(sessionService.getDispatchState(first.sessionId)).toEqual({ state: 'dispatching' }));
+      const second = await sessionService.create({ directory: '/repo/app', prompt: 'Second', model: 'openai/gpt-5.5' });
+      await vi.waitFor(() => expect(sessionService.getDispatchState(second.sessionId)).toEqual({ state: 'dispatching' }));
+
+      expect(sessionService.getDispatchState(first.sessionId)).toEqual({ state: 'dispatching' });
+      await vi.waitFor(() => expect(pendingPrompts).toHaveLength(2));
+      pendingPrompts[1]({ ok: true, text: async () => '' });
+      await vi.waitFor(() => expect(sessionService.getDispatchState(second.sessionId)).toBeNull());
+      expect(sessionService.getDispatchState(first.sessionId)).toEqual({ state: 'dispatching' });
+      pendingPrompts[0]({ ok: true, text: async () => '' });
+      await vi.waitFor(() => expect(sessionService.getDispatchState(first.sessionId)).toEqual({ state: 'dispatched' }));
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -199,15 +258,72 @@ describe('openchamber session routes', () => {
       const response = await request(app)
         .post('/api/openchamber/sessions')
         .send({ directory: '/repo/app', prompt: 'Run this', model: 'openai/gpt-5.5' })
-        .expect(200);
+        .expect(202);
 
       expect(response.body.sessionId).toBe('ses_123');
-      expect(response.body.promptDispatched).toBe(true);
+      expect(response.body).toMatchObject({ promptAccepted: true, promptDispatchState: 'queued', promptDispatched: false });
+      await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(true));
       expect(fetchMock).toHaveBeenCalledWith(
         'http://opencode.test/session/ses_123/prompt_async?directory=%2Frepo%2Fapp',
         expect.objectContaining({ method: 'POST' }),
       );
     } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('returns before a blocking initial prompt dispatch and records its state transitions', async () => {
+    const originalFetch = globalThis.fetch;
+    let resolvePrompt;
+    const promptResponse = new Promise((resolve) => { resolvePrompt = resolve; });
+    const fetchMock = vi.fn(async (url) => {
+      if (String(url).includes('/prompt_async')) return promptResponse;
+      return { ok: true, json: async () => ({ id: 'ses_123' }) };
+    });
+    globalThis.fetch = fetchMock;
+    try {
+      const { app, sessionService } = createApp();
+      const response = await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', prompt: 'Run this', model: 'openai/gpt-5.5' })
+        .expect(202);
+
+      expect(response.body).toMatchObject({ promptAccepted: true, promptDispatchState: 'queued', promptDispatched: false });
+      await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(true));
+      expect(sessionService.getDispatchState('ses_123')).toEqual({ state: 'dispatching' });
+      expect(fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'))).toHaveLength(1);
+
+      resolvePrompt({ ok: true, text: async () => '' });
+      await vi.waitFor(() => expect(sessionService.getDispatchState('ses_123')).toEqual({ state: 'dispatched' }));
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('catches failed detached initial prompt dispatches and exposes safe failure state', async () => {
+    const originalFetch = globalThis.fetch;
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    globalThis.fetch = vi.fn(async (url) => {
+      if (String(url).includes('/prompt_async')) throw new Error('upstream details must not reach clients');
+      return { ok: true, json: async () => ({ id: 'ses_123' }) };
+    });
+    try {
+      const { app, sessionService } = createApp();
+      await request(app)
+        .post('/api/openchamber/sessions')
+        .send({ directory: '/repo/app', prompt: 'Run this', model: 'openai/gpt-5.5' })
+        .expect(202);
+
+      await vi.waitFor(() => expect(sessionService.getDispatchState('ses_123')).toEqual({
+        state: 'failed',
+        failure: { code: 'initial-prompt-dispatch-failed', message: 'Initial prompt dispatch failed' },
+      }));
+      expect(errorSpy).toHaveBeenCalledWith(
+        '[OpenChamberSessions] initial prompt dispatch failed for ses_123:',
+        expect.any(Error),
+      );
+    } finally {
+      errorSpy.mockRestore();
       globalThis.fetch = originalFetch;
     }
   });
@@ -231,8 +347,9 @@ describe('openchamber session routes', () => {
           goal: true,
           goalTokenBudget: 200000,
         })
-        .expect(200);
+        .expect(202);
 
+      await vi.waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).includes('/prompt_async'))).toBe(true));
       const promptCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/prompt_async'));
       const promptPayload = JSON.parse(promptCall[1].body);
       expect(createSessionGoal).toHaveBeenCalledWith(expect.objectContaining({
@@ -248,7 +365,7 @@ describe('openchamber session routes', () => {
         { type: 'text', text: 'Finish and verify the migration' },
         expect.objectContaining({ type: 'text', synthetic: true }),
       ]);
-      expect(response.body).toMatchObject({ goalEnabled: true, goalTokenBudget: 200000, promptDispatched: true });
+      expect(response.body).toMatchObject({ goalEnabled: true, goalTokenBudget: 200000, promptAccepted: true, promptDispatchState: 'queued', promptDispatched: false });
     } finally {
       globalThis.fetch = originalFetch;
     }
@@ -297,7 +414,7 @@ describe('openchamber session routes', () => {
           prompt: 'Run this',
           model: 'openai/gpt-5.5',
         })
-        .expect(200);
+        .expect(202);
 
       expect(createWorktreeMock).toHaveBeenCalledWith('/repo/app', {
         mode: 'new',
@@ -308,6 +425,10 @@ describe('openchamber session routes', () => {
       });
       expect(response.body.directory).toBe('/repo/worktrees/side-task');
       expect(response.body.worktree.path).toBe('/repo/worktrees/side-task');
+      await vi.waitFor(() => expect(globalThis.fetch).toHaveBeenCalledWith(
+        'http://opencode.test/session/ses_123/prompt_async?directory=%2Frepo%2Fworktrees%2Fside-task',
+        expect.objectContaining({ method: 'POST' }),
+      ));
       expect(globalThis.fetch).toHaveBeenCalledWith(
         'http://opencode.test/session/ses_123/prompt_async?directory=%2Frepo%2Fworktrees%2Fside-task',
         expect.objectContaining({ method: 'POST' }),

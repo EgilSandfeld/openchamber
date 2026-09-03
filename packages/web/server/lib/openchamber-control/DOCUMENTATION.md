@@ -30,7 +30,19 @@ other.
   APIs. Message output includes only ordered `text` parts.
 - Wait never treats an initial idle response as completion after dispatch. It
   requires observed activity or a newly completed assistant message.
-- Timeout and cancellation are failures, never authoritative idle results.
+- Initial `session.create` prompt preparation and dispatch are accepted in
+  process and run after the create response. `session.status` exposes its transient
+  `promptDispatchState` (`queued`, `dispatching`, `dispatched`, or `failed`)
+  and client-safe failure metadata. This state is not persisted, retried, or
+  recovered after a server restart.
+- `wait: true` uses one deadline for initial dispatch and subsequent idle
+  waiting; cancellation applies to both. Timeout and cancellation are failures,
+  never authoritative idle results. Individual pre-existing `getClient`, status,
+  and message SDK calls remain outside that overall deadline.
+- Dispatch status is one in-memory map. Active entries are never evicted, so
+  they can temporarily make it exceed 100 entries. Terminal entries are trimmed
+  back to that limit as dispatches settle and are removed after five minutes;
+  this is not a broker and is lost on restart.
 - Validation that protects side effects runs before session creation or
   dispatch.
 - Send and fork dispatches without an explicit model/agent/variant reuse the

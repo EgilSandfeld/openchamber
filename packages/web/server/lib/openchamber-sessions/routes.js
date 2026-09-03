@@ -36,6 +36,9 @@ const FALLBACK_PROVIDER_ID = 'opencode';
 const FALLBACK_MODEL_ID = 'big-pickle';
 const MIN_GOAL_TOKEN_BUDGET = 1_000;
 const MAX_GOAL_TOKEN_BUDGET = 100_000_000;
+// Terminal state is status-only. It is a short-lived diagnostic, not a queue.
+const DISPATCH_STATUS_TTL_MS = 5 * 60 * 1000;
+const MAX_DISPATCH_ENTRIES = 100;
 
 const resolveGoalInput = (payload, prompt) => {
   const enabled = payload?.goal === true;
@@ -297,6 +300,8 @@ export const createOpenChamberSessionService = (dependencies) => {
     waitForOpenCodeReady,
     emitSessionCreatedEvent,
     createSessionGoal: createSessionGoalOverride,
+    dispatchStatusTtlMs = DISPATCH_STATUS_TTL_MS,
+    maxDispatchEntries = MAX_DISPATCH_ENTRIES,
   } = dependencies;
 
   // Last user message of an existing session, as a selection to reuse. Returns
@@ -322,7 +327,7 @@ export const createOpenChamberSessionService = (dependencies) => {
     return null;
   };
 
-  const dispatchPrompt = async ({
+  const preparePromptDispatch = async ({
     client,
     baseUrl,
     authHeaders,
@@ -397,6 +402,35 @@ export const createOpenChamberSessionService = (dependencies) => {
       });
     }
 
+    return {
+      model,
+      agent,
+      variant,
+      resolvedCommand,
+      promptPayload: {
+        model,
+        ...(agent ? { agent } : {}),
+        ...(variant ? { variant } : {}),
+        parts: [
+          { type: 'text', text: expandedPrompt },
+          ...(goalInput.enabled
+            ? [{ type: 'text', text: buildGoalIntroText(goalInput.tokenBudget), synthetic: true }]
+            : []),
+        ],
+      },
+    };
+  };
+
+  const dispatchPreparedPrompt = async ({
+    client,
+    baseUrl,
+    authHeaders,
+    sessionID,
+    directory,
+    goalInput,
+    prepared,
+  }) => {
+    const { model, agent, variant, resolvedCommand, promptPayload } = prepared;
     const markGoalPartial = (error) => {
       if (goalInput.enabled && error && typeof error === 'object') error.goalConfigured = true;
       return error;
@@ -423,17 +457,7 @@ export const createOpenChamberSessionService = (dependencies) => {
           authHeaders,
           sessionID,
           directory,
-          payload: {
-            model,
-            ...(agent ? { agent } : {}),
-            ...(variant ? { variant } : {}),
-            parts: [
-              { type: 'text', text: expandedPrompt },
-              ...(goalInput.enabled
-                ? [{ type: 'text', text: buildGoalIntroText(goalInput.tokenBudget), synthetic: true }]
-                : []),
-            ],
-          },
+          payload: promptPayload,
         });
       } catch (error) {
         throw markGoalPartial(error);
@@ -441,6 +465,73 @@ export const createOpenChamberSessionService = (dependencies) => {
     }
 
     return { model, agent, variant, promptDispatched: true, dispatchedAsCommand: Boolean(resolvedCommand) };
+  };
+
+  const dispatchPrompt = async (input) => {
+    const prepared = await preparePromptDispatch(input);
+    return dispatchPreparedPrompt({ ...input, prepared });
+  };
+
+  const dispatchEntries = new Map();
+  const removeDispatchEntry = (sessionID, entry) => {
+    if (dispatchEntries.get(sessionID) !== entry) return;
+    if (entry.cleanupTimer) clearTimeout(entry.cleanupTimer);
+    dispatchEntries.delete(sessionID);
+  };
+  const trimTerminalEntries = (limit) => {
+    while (dispatchEntries.size > limit) {
+      const terminal = [...dispatchEntries].find(([, entry]) => !entry.promise);
+      if (!terminal) return;
+      const [sessionID, entry] = terminal;
+      removeDispatchEntry(sessionID, entry);
+    }
+  };
+  const makeDispatchRoom = () => trimTerminalEntries(maxDispatchEntries - 1);
+  const getDispatchState = (sessionID) => {
+    const entry = dispatchEntries.get(sessionID);
+    return entry ? {
+      state: entry.state,
+      ...(entry.dispatchedAsCommand === true ? { dispatchedAsCommand: true } : {}),
+      ...(entry.failure ? { failure: entry.failure } : {}),
+    } : null;
+  };
+  const startInitialDispatch = (input) => {
+    const { sessionID } = input;
+    makeDispatchRoom();
+    const entry = { state: 'queued' };
+    dispatchEntries.set(sessionID, entry);
+    const dispatch = Promise.resolve().then(async () => {
+      entry.state = 'dispatching';
+      return dispatchPrompt(input);
+    }).then((result) => {
+      entry.state = 'dispatched';
+      entry.dispatchedAsCommand = result.dispatchedAsCommand === true;
+      return result;
+    }, (error) => {
+      entry.state = 'failed';
+      entry.failure = { code: 'initial-prompt-dispatch-failed', message: 'Initial prompt dispatch failed' };
+      console.error(`[OpenChamberSessions] initial prompt dispatch failed for ${sessionID}:`, error);
+      throw error;
+    }).finally(() => {
+      // Do not retain the dispatch promise or request/preparation closures after settlement.
+      delete entry.promise;
+      entry.cleanupTimer = setTimeout(() => removeDispatchEntry(sessionID, entry), dispatchStatusTtlMs);
+      entry.cleanupTimer.unref?.();
+      trimTerminalEntries(maxDispatchEntries);
+    });
+    entry.promise = dispatch;
+    // The detached request must always have a rejection observer. Callers that
+    // explicitly wait can still observe the original rejection below.
+    dispatch.catch(() => {});
+  };
+  const waitForDispatch = async (sessionID) => {
+    const entry = dispatchEntries.get(sessionID);
+    if (!entry) return undefined;
+    if (entry.promise) return entry.promise;
+    if (entry.state === 'dispatched') {
+      return { promptDispatched: true, dispatchedAsCommand: entry.dispatchedAsCommand === true };
+    }
+    throw new Error('Initial prompt dispatch failed');
   };
 
   const create = async (payload = {}) => {
@@ -488,9 +579,11 @@ export const createOpenChamberSessionService = (dependencies) => {
       ...(title ? { title } : {}),
     });
 
-    let dispatch = { model, agent, variant, promptDispatched: false, dispatchedAsCommand: false };
+    const dispatch = { model, agent, variant, promptDispatched: false, dispatchedAsCommand: false };
+    let promptAccepted = false;
+    let promptDispatchState = null;
     if (prompt) {
-      dispatch = await dispatchPrompt({
+      startInitialDispatch({
         client,
         baseUrl,
         authHeaders,
@@ -502,6 +595,8 @@ export const createOpenChamberSessionService = (dependencies) => {
         requestedAgent: agent,
         requestedVariant: variant,
       });
+      promptAccepted = true;
+      promptDispatchState = 'queued';
     }
 
     const result = {
@@ -515,6 +610,8 @@ export const createOpenChamberSessionService = (dependencies) => {
       ...(prompt && dispatch.variant ? { variant: dispatch.variant } : {}),
       promptDispatched: dispatch.promptDispatched,
       dispatchedAsCommand: dispatch.dispatchedAsCommand,
+      promptAccepted,
+      promptDispatchState,
       ...(goalInput.enabled ? { goalEnabled: true } : {}),
       ...(goalInput.tokenBudget ? { goalTokenBudget: goalInput.tokenBudget } : {}),
     };
@@ -531,6 +628,8 @@ export const createOpenChamberSessionService = (dependencies) => {
         ...(prompt && dispatch.variant ? { variant: dispatch.variant } : {}),
         promptDispatched: dispatch.promptDispatched,
         dispatchedAsCommand: dispatch.dispatchedAsCommand,
+        promptAccepted,
+        promptDispatchState,
         ...(goalInput.enabled ? { goalEnabled: true } : {}),
         ...(goalInput.tokenBudget ? { goalTokenBudget: goalInput.tokenBudget } : {}),
         createdAt: Date.now(),
@@ -659,6 +758,8 @@ export const createOpenChamberSessionService = (dependencies) => {
     create,
     send: (sessionID, payload) => runExisting('send', sessionID, payload),
     fork: (sessionID, payload) => runExisting('fork', sessionID, payload),
+    getDispatchState,
+    waitForDispatch,
   };
 };
 
@@ -680,7 +781,7 @@ export const registerOpenChamberSessionRoutes = (app, dependencies) => {
 
   app.post('/api/openchamber/sessions', express.json({ limit: '1mb' }), async (req, res) => {
     try {
-      return res.json(await service.create(req.body && typeof req.body === 'object' ? req.body : {}));
+      return res.status(202).json(await service.create(req.body && typeof req.body === 'object' ? req.body : {}));
     } catch (error) {
       console.error('[OpenChamberSessions] failed to create session:', error);
       return sendServiceError(res, error, 'Failed to create session');
