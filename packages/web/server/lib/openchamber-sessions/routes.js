@@ -253,8 +253,16 @@ const SESSION_CREATE_METADATA_KEY = 'sessionCreate';
 const SESSION_CREATE_LIST_LIMIT = 10_000;
 const SESSION_CREATE_CLAIM_VERSION = 2;
 
+const handoffSender = (value) => {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string' || !/^ses_[A-Za-z0-9]{1,124}$/.test(value)) {
+    throw new OpenChamberControlError('Expected one bounded x-openchamber-handoff-from-session-id header', 400);
+  }
+  return value;
+};
+
 const isArchivedSession = (session) => session?.archived === true
-  || (session?.time?.archived !== undefined && session.time.archived !== null);
+  || Boolean(session?.time?.archived);
 
 const sessionCreateRecord = (session) => {
   const record = session?.metadata?.openchamber?.[SESSION_CREATE_METADATA_KEY];
@@ -274,12 +282,13 @@ const requestFingerprint = ({ directory, title, prompt, model, agent, variant })
   }))
   .digest('hex');
 
-const listKeyedSessions = async ({ baseUrl, authHeaders, idempotencyKey }) => {
+const listKeyedSessions = async ({ baseUrl, authHeaders, idempotencyKey, signal }) => {
   const url = new URL(`${baseUrl}/experimental/session`);
   url.searchParams.set('limit', String(SESSION_CREATE_LIST_LIMIT));
   url.searchParams.set('roots', 'true');
   url.searchParams.set('archived', 'true');
   const response = await fetch(url.toString(), {
+    signal,
     headers: { ...authHeaders, accept: 'application/json' },
   });
   if (!response.ok) throw new OpenChamberControlError('Unable to prove keyed session uniqueness', 500);
@@ -311,6 +320,10 @@ export const createSessionCreateClaimStore = ({ directory = defaultSessionCreate
     ownerInstanceId: state.ownerInstanceId,
     ownerPid: state.ownerPid,
     phase: state.phase,
+    ...(state.fromSessionID ? { fromSessionID: state.fromSessionID } : {}),
+    ...(state.messageID ? { messageID: state.messageID } : {}),
+    ...(state.selection ? { selection: state.selection } : {}),
+    ...(state.recovery ? { recovery: state.recovery } : {}),
     ...(state.sessionID ? { sessionID: state.sessionID } : {}),
     createdAt: state.createdAt,
     updatedAt: state.updatedAt,
@@ -556,11 +569,58 @@ const resolveRequestedDirectory = async ({ payload, readSettingsFromDiskMigrated
     const { root } = await resolvePrimaryWorktreeRoot(validated.directory);
     project = projects.find((entry) => entry.path === root);
   }
-  return { ok: true, directory: validated.directory, ...(project ? { projectId: project.id } : {}) };
+  const wireDirectory = /^(?:[A-Za-z]:[\\/]|\\\\)/.test(directory)
+    && path.win32.normalize(directory).toLowerCase() === path.win32.normalize(validated.directory).toLowerCase()
+    ? path.win32.normalize(directory) : validated.directory;
+  return { ok: true, directory: validated.directory, wireDirectory, ...(project ? { projectId: project.id } : {}) };
 };
 
 const PROMPT_LANDED_TIMEOUT_MS = 5_000;
 const PROMPT_LANDED_POLL_MS = 150;
+
+// Reads may be aborted. Mutation deadlines only stop waiting, never cancel or replay.
+const boundedRead = async (read, timeoutMs = PROMPT_LANDED_TIMEOUT_MS, cancelOnTimeout = true) => {
+  const controller = new AbortController();
+  let timer;
+  try {
+    return await Promise.race([
+      Promise.resolve().then(() => read(controller.signal)),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          if (cancelOnTimeout) controller.abort();
+          reject(new Error('OpenCode observation timed out'));
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};
+
+const observeHandoff = async ({ client, sessionID, directory, messageID, selection, failed = () => false }) => {
+  const deadline = Date.now() + PROMPT_LANDED_TIMEOUT_MS;
+  for (;;) {
+    if (failed()) return false;
+    try {
+      const response = await boundedRead((signal) => client.session.message(
+        { sessionID, directory, messageID }, { signal },
+      ), Math.max(1, deadline - Date.now()));
+      const info = response?.data?.info;
+      const recordedText = response?.data?.parts?.some((part) => part?.type === 'text'
+        && part.messageID === messageID && part.sessionID === sessionID
+        && part.synthetic !== true && part.ignored !== true && asNonEmptyString(part.text));
+      if (!response?.error && info?.id === messageID && info.sessionID === sessionID
+        && info.role === 'user' && info.agent === selection.agent
+        && info.model?.providerID === selection.model.providerID
+        && info.model?.modelID === selection.model.modelID
+        && (info.model?.variant ?? null) === (selection.variant ?? null) && recordedText && !failed()) return true;
+    } catch {
+      // A failed read is unknown, never acceptance.
+    }
+    if (failed() || Date.now() >= deadline) return false;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(PROMPT_LANDED_POLL_MS, deadline - Date.now())));
+  }
+};
 
 // createWorktree returns while the worktree is still being populated in the
 // background (git reset --hard after a --no-checkout add). Dispatching a
@@ -942,19 +1002,25 @@ export const createOpenChamberSessionService = (dependencies) => {
 
   const keyedCreates = new Map();
 
-  const createKeyed = async ({ idempotencyKey, fingerprint, title, prompt, model, agent, variant, resolvedDirectory }) => {
+  const createKeyed = async ({ idempotencyKey, fingerprint, title, prompt, model, agent, variant, resolvedDirectory, fromSessionID, recovery }) => {
     const directory = resolvedDirectory.directory;
     const baseUrl = buildOpenCodeUrl('/', '').replace(/\/$/, '');
     const authHeaders = getOpenCodeAuthHeaders();
     const client = createOpencodeClient({ baseUrl, headers: authHeaders });
+    let lineageSource = fromSessionID ? 'captured' : 'missing';
+    let boundSender = null;
     const resultFor = (sessionID, dispatch, reused = false) => ({
       sessionId: sessionID,
-      directory,
+      directory: resolvedDirectory.wireDirectory || directory,
+      requestedDirectory: resolvedDirectory.wireDirectory || directory,
+      handoffFromSessionId: boundSender,
+      lineageSource,
       ...(resolvedDirectory.projectId ? { projectId: resolvedDirectory.projectId } : {}),
       ...(title ? { title } : {}),
-      ...(prompt && dispatch.model ? { model: dispatch.model } : {}),
-      ...(prompt && dispatch.agent ? { agent: dispatch.agent } : {}),
-      ...(prompt && dispatch.variant ? { variant: dispatch.variant } : {}),
+      model: dispatch.model || model || null,
+      agent: dispatch.agent || agent || null,
+      variant: dispatch.variant || variant || null,
+      ...(dispatch.messageID ? { messageID: dispatch.messageID } : {}),
       promptDispatched: dispatch.promptDispatched === true,
       ...(dispatch.promptError ? { promptError: dispatch.promptError } : {}),
       dispatchedAsCommand: dispatch.dispatchedAsCommand === true,
@@ -985,9 +1051,12 @@ export const createOpenChamberSessionService = (dependencies) => {
       if (state.fingerprint !== fingerprint || state.directory !== directory) {
         throw new OpenChamberControlError('Idempotency key was already used for a different request', 409);
       }
+      if ((state.fromSessionID || null) !== fromSessionID && !recovery) {
+        throw new OpenChamberControlError('Handoff sender does not match the original claim', 409);
+      }
     };
     const findGlobal = async () => {
-      const matches = await listKeyedSessions({ baseUrl, authHeaders, idempotencyKey });
+      const matches = await boundedRead((signal) => listKeyedSessions({ baseUrl, authHeaders, idempotencyKey, signal }));
       if (matches.length > 1) throw new OpenChamberControlError('Multiple sessions use this idempotency key', 409);
       return matches[0] || null;
     };
@@ -1000,6 +1069,9 @@ export const createOpenChamberSessionService = (dependencies) => {
       if (session?.directory !== directory || record.requestFingerprint !== fingerprint) {
         throw new OpenChamberControlError('Idempotency key was already used for a different request', 409);
       }
+      if ((record.fromSessionID || null) !== (state.fromSessionID || null)) {
+        throw new OpenChamberControlError('Handoff sender metadata does not match the claim', 409);
+      }
       if (record.phase === 'dispatched' && isRecord(record.dispatchResult)) {
         return { result: resultFor(sessionID, record.dispatchResult, true) };
       }
@@ -1008,10 +1080,154 @@ export const createOpenChamberSessionService = (dependencies) => {
       }
       return { sessionID };
     };
+    const verifyReceiver = async (state, allowArchived = false) => {
+      const session = await findGlobal();
+      const record = sessionCreateRecord(session);
+      if (!session || session.id !== state.sessionID || session.directory !== directory
+        || record?.requestFingerprint !== fingerprint || (record.fromSessionID || null) !== (state.fromSessionID || null)) {
+        throw new OpenChamberControlError('Unable to verify the original keyed receiver and lineage', 409);
+      }
+      if (!allowArchived && isArchivedSession(session)) return ambiguousDispatch(state.sessionID, 'keyed-session-archived');
+      return session;
+    };
+    const prepareHandoff = async (originalSelection) => {
+      const parsed = parseScheduledCommandPrompt(prompt);
+      if (!parsed) throw new OpenChamberControlError('Recovery requires the original slash command', 400);
+      const response = await boundedRead((signal) => client.command.list({ directory }, { signal }));
+      if (response?.error || !Array.isArray(response?.data)
+        || response.data.filter((entry) => entry?.name === parsed.command).length !== 1) {
+        throw new OpenChamberControlError('Handoff command discovery failed; literal prompt fallback is disabled', 409);
+      }
+      let selection = originalSelection || { model, agent, variant: variant || null };
+      if (!selection.model || !selection.agent) {
+        const defaults = resolveDefaultSelection(await fetchSelectionInputs({
+          buildOpenCodeUrl, authHeaders, directory, readSettingsFromDiskMigrated,
+        }));
+        selection = { model: model || defaults.model, agent: agent || defaults.agent, variant: variant || (!model ? defaults.variant : null) || null };
+      }
+      if (!selection.model || !selection.agent) throw new OpenChamberControlError('Handoff selection is unavailable', 409);
+      return { parsed, selection };
+    };
+    const reconcileHandoff = async (state, attempt = state, reused = true) => {
+      if (!attempt.messageID || !attempt.selection || !await observeHandoff({
+        client, sessionID: state.sessionID, directory, messageID: attempt.messageID, selection: attempt.selection,
+      })) return ambiguousDispatch(state.sessionID, 'dispatch-unknown');
+      return resultFor(state.sessionID, { ...attempt.selection, messageID: attempt.messageID, promptDispatched: true, dispatchedAsCommand: true }, reused);
+    };
+    const invokeHandoff = async (state, attempt, parsed) => {
+      let failed = false;
+      // Attach rejection handling immediately; the command intentionally outlives
+      // this HTTP request. Never replay it, even when observation times out.
+      Promise.resolve().then(() => client.session.command({
+        sessionID: state.sessionID,
+        directory,
+        messageID: attempt.messageID,
+        command: parsed.command,
+        arguments: parsed.arguments,
+        agent: attempt.selection.agent,
+        model: `${attempt.selection.model.providerID}/${attempt.selection.model.modelID}`,
+        ...(attempt.selection.variant ? { variant: attempt.selection.variant } : {}),
+      })).then((response) => { failed = Boolean(response?.error); }, () => { failed = true; });
+      const accepted = await observeHandoff({
+        client, sessionID: state.sessionID, directory, messageID: attempt.messageID, selection: attempt.selection, failed: () => failed,
+      });
+      if (!accepted) return ambiguousDispatch(state.sessionID, 'dispatch-unknown');
+      const dispatch = { ...attempt.selection, messageID: attempt.messageID, promptDispatched: true, dispatchedAsCommand: true };
+      await claimStore.write({ ...state, phase: 'dispatched', dispatchResult: compactDispatch(dispatch), updatedAt: Date.now() });
+      return resultFor(state.sessionID, dispatch);
+    };
+    const dispatchHandoff = async (state) => {
+      const { parsed, selection } = await prepareHandoff();
+      const dispatching = await claimStore.write({
+        ...state, phase: 'dispatching', messageID: `msg_${randomUUID().replaceAll('-', '')}`, selection, updatedAt: Date.now(),
+      });
+      return invokeHandoff(dispatching, dispatching, parsed);
+    };
+    const checkpoint = async (sessionID) => {
+      const response = await boundedRead((signal) => client.session.messages({ sessionID, directory }, { signal }));
+      if (response?.error || !Array.isArray(response?.data) || response.data.some((message) => message?.info?.sessionID !== sessionID)) {
+        throw new OpenChamberControlError('Unable to read the complete receiver transcript', 409);
+      }
+      return createHash('sha256').update(JSON.stringify(response.data)).digest('hex');
+    };
+    const requireIdleCheckpoint = async (state) => {
+      const response = await boundedRead((signal) => client.session.status({ directory }, { signal }));
+      // OpenCode 1.18.29 deletes idle entries from its authoritative directory
+      // status map. Absence means idle only after a successful complete read.
+      if (response?.error || !isRecord(response?.data)
+        || Object.prototype.hasOwnProperty.call(response.data, state.sessionID) && response.data[state.sessionID]?.type !== 'idle') {
+        throw new OpenChamberControlError('Recovery requires authoritative idle status', 409);
+      }
+      if (await checkpoint(state.sessionID) !== recovery.transcriptCheckpoint) {
+        throw new OpenChamberControlError('Receiver transcript checkpoint changed', 409);
+      }
+    };
+    const recoverHandoff = async (state) => {
+      const admission = recovery?.admission;
+      const refs = admission?.receiptRefs;
+      if (!fromSessionID || recovery.sessionId !== state.sessionID || recovery.requestFingerprint !== fingerprint
+        || !/^[a-f0-9]{64}$/.test(recovery.transcriptCheckpoint || '')
+        || admission?.admitted !== true || admission.fromSessionID !== fromSessionID || admission.receiverSessionID !== state.sessionID
+        || !Array.isArray(refs) || refs.length < 1 || refs.length > 10
+        || refs.some((ref) => typeof ref !== 'string' || !ref.trim() || ref.length > 512)) {
+        throw new OpenChamberControlError('Recovery requires original identity, checkpoint, and parent admission receipt references', 400);
+      }
+      if (state.fromSessionID && state.fromSessionID !== fromSessionID) {
+        throw new OpenChamberControlError('Recovery cannot change captured lineage', 409);
+      }
+      const migration = recovery.lineageMigration;
+      if (!state.fromSessionID && (migration?.fromSessionID !== fromSessionID
+        || typeof migration.originalSenderEvidenceRef !== 'string'
+        || !migration.originalSenderEvidenceRef.trim() || migration.originalSenderEvidenceRef.length > 512)) {
+        throw new OpenChamberControlError('Legacy lineage requires an explicit original-sender evidence migration', 409);
+      }
+      if (!state.fromSessionID) lineageSource = 'explicit-migration';
+      const audit = {
+        fromSessionID,
+        transcriptCheckpoint: recovery.transcriptCheckpoint,
+        admission: { admitted: true, fromSessionID, receiverSessionID: state.sessionID, receiptRefs: refs },
+        ...(!state.fromSessionID ? { lineageMigration: { fromSessionID, originalSenderEvidenceRef: migration.originalSenderEvidenceRef } } : {}),
+      };
+      const requestHash = createHash('sha256').update(JSON.stringify(audit)).digest('hex');
+      const session = await verifyReceiver(state, true);
+      if (state.recovery) {
+        if (state.recovery.requestHash !== requestHash) throw new OpenChamberControlError('Recovery attempt is immutable', 409);
+        boundSender = state.recovery.fromSessionID;
+        if (isArchivedSession(session)) return ambiguousDispatch(state.sessionID, 'recovery-unknown');
+        return reconcileHandoff(state, state.recovery);
+      }
+      if (!isArchivedSession(session)) throw new OpenChamberControlError('Recovery requires an archived receiver', 409);
+      await requireIdleCheckpoint(state);
+      await validateRequestedSelection({ directory, requestedModel: model, requestedAgent: agent, requestedVariant: variant });
+      const { parsed, selection } = await prepareHandoff(state.selection);
+      const attempt = { ...audit, requestHash, messageID: `msg_${randomUUID().replaceAll('-', '')}`, selection, reservedAt: Date.now() };
+      // Reservation precedes every mutation. Any crash from here consumes the
+      // one attempt, including a crash before unarchive actually reaches OpenCode.
+      const reserved = await claimStore.write({ ...state, recovery: attempt, updatedAt: Date.now() });
+      boundSender = reserved.recovery.fromSessionID;
+      try {
+        await requireIdleCheckpoint(state);
+        // Stop waiting, not the possible mutation. The reservation is consumed
+        // and the key lock is released on timeout; retries must never resend.
+        const updated = await boundedRead(() => client.session.update({ sessionID: state.sessionID, directory, time: { archived: 0 } }), PROMPT_LANDED_TIMEOUT_MS, false);
+        if (updated?.error) return ambiguousDispatch(state.sessionID, 'recovery-unknown');
+        const readback = await boundedRead((signal) => client.session.get({ sessionID: state.sessionID, directory }, { signal }));
+        const readbackRecord = sessionCreateRecord(readback?.data);
+        if (readback?.error || readback?.data?.id !== state.sessionID || readback.data.directory !== directory
+          || readbackRecord?.requestFingerprint !== fingerprint || readbackRecord.idempotencyKey !== idempotencyKey
+          || (readbackRecord.fromSessionID || null) !== (state.fromSessionID || null)
+          || readback.data.time?.archived !== 0 || isArchivedSession(readback.data)) return ambiguousDispatch(state.sessionID, 'recovery-unknown');
+        await requireIdleCheckpoint(state);
+        return await invokeHandoff(reserved, attempt, parsed);
+      } catch {
+        return ambiguousDispatch(state.sessionID, 'recovery-unknown');
+      }
+    };
     const dispatchCreated = async (state) => {
       let dispatch = { model, agent, variant, promptDispatched: false, dispatchedAsCommand: false };
       if (prompt) {
         await validateRequestedSelection({ directory, requestedModel: model, requestedAgent: agent, requestedVariant: variant });
+        if (parseScheduledCommandPrompt(prompt)) return dispatchHandoff(state);
         const dispatching = await claimStore.write({ ...state, phase: 'dispatching', updatedAt: Date.now() });
         try {
           dispatch = await dispatchPrompt({
@@ -1064,13 +1280,21 @@ export const createOpenChamberSessionService = (dependencies) => {
     });
     const resumeClaim = async (state, ownsClaim = false) => {
       verifyState(state);
-      if (state.phase === 'dispatched' && isRecord(state.dispatchResult)) return resultFor(state.sessionID, state.dispatchResult, true);
-      if (state.phase === 'dispatching' || state.phase === 'dispatch-unknown') return ambiguousDispatch(state.sessionID);
+      boundSender = state.fromSessionID || null;
+      if (recovery) return recoverHandoff(state);
+      if (state.phase === 'dispatched' || state.phase === 'dispatching' || state.phase === 'dispatch-unknown' || state.recovery) {
+        await verifyReceiver(state);
+        if (state.recovery) return ambiguousDispatch(state.sessionID, 'explicit-recovery-required');
+        if (state.messageID && state.selection) return reconcileHandoff(state);
+        if (state.phase === 'dispatched' && isRecord(state.dispatchResult)) return resultFor(state.sessionID, state.dispatchResult, true);
+        return ambiguousDispatch(state.sessionID);
+      }
 
       const sameOwner = state.ownerInstanceId === serviceInstanceId;
       if (!sameOwner && await ownerIsLive(state)) return pendingState(state);
 
       if (state.phase === 'created' && state.sessionID) {
+        await verifyReceiver(state);
         if (!sameOwner) {
           const recovered = await reconcileGlobal(state);
           if (recovered?.result) return recovered.result;
@@ -1100,6 +1324,7 @@ export const createOpenChamberSessionService = (dependencies) => {
             requestFingerprint: fingerprint,
             phase: 'created',
             hasPrompt: Boolean(prompt),
+            ...(fromSessionID ? { fromSessionID } : {}),
             createdAt: creating.createdAt,
           };
           sessionID = await createSession({
@@ -1126,6 +1351,7 @@ export const createOpenChamberSessionService = (dependencies) => {
       key: idempotencyKey,
       fingerprint,
       directory,
+      ...(fromSessionID ? { fromSessionID } : {}),
       ownerInstanceId: serviceInstanceId,
       ownerPid: process.pid,
       phase: 'claimed',
@@ -1135,6 +1361,11 @@ export const createOpenChamberSessionService = (dependencies) => {
     const lock = await claimStore.acquireLock(idempotencyKey, serviceInstanceId, isOwnerProcessAlive);
     if (!lock.acquired) return pendingState({});
     try {
+      if (recovery) {
+        const state = await claimStore.read(idempotencyKey);
+        if (!state) throw new OpenChamberControlError('Recovery requires the original durable claim', 409);
+        return await resumeClaim(state);
+      }
       const claim = await claimStore.claim(initialState);
       return await resumeClaim(claim.state, claim.owner);
     } finally {
@@ -1142,11 +1373,18 @@ export const createOpenChamberSessionService = (dependencies) => {
     }
   };
 
-  const create = async (payload = {}) => {
+  const create = async (payload = {}, context = {}) => {
+    const fromSessionID = handoffSender(context.fromSessionID);
+    const recovery = context.recovery;
     const suppliedKey = payload?.idempotencyKey;
     const idempotencyKey = suppliedKey === undefined ? null : asNonEmptyString(suppliedKey);
     if (suppliedKey !== undefined && (!idempotencyKey || idempotencyKey.length > 512)) {
       throw new OpenChamberControlError('idempotencyKey must be a non-empty string of at most 512 characters', 400);
+    }
+    if ((fromSessionID || recovery) && !idempotencyKey) throw new OpenChamberControlError('Handoff requires idempotencyKey', 400);
+    if (idempotencyKey?.startsWith('notion-loop:v1:') && !fromSessionID
+      && !await claimStore.read(idempotencyKey)) {
+      throw new OpenChamberControlError('New notion-loop handoffs require x-openchamber-handoff-from-session-id', 400);
     }
     if (idempotencyKey && (Object.prototype.hasOwnProperty.call(payload, 'worktree') || Object.prototype.hasOwnProperty.call(payload, 'goal'))) {
       throw new OpenChamberControlError('idempotencyKey requests cannot use worktree or goal', 400);
@@ -1182,16 +1420,16 @@ export const createOpenChamberSessionService = (dependencies) => {
       });
       const inFlight = keyedCreates.get(idempotencyKey);
       if (inFlight) {
-        if (inFlight.fingerprint !== fingerprint) {
+        if (inFlight.fingerprint !== fingerprint || inFlight.fromSessionID !== fromSessionID || recovery || inFlight.recovery) {
           throw new OpenChamberControlError('Idempotency key was already used for a different request', 409);
         }
         return inFlight.promise;
       }
       const promise = (async () => {
         if (typeof waitForOpenCodeReady === 'function') await waitForOpenCodeReady(10_000, 250);
-        return createKeyed({ idempotencyKey, fingerprint, title, prompt, model, agent, variant, resolvedDirectory });
+        return createKeyed({ idempotencyKey, fingerprint, title, prompt, model, agent, variant, resolvedDirectory, fromSessionID, recovery });
       })();
-      keyedCreates.set(idempotencyKey, { fingerprint, promise });
+      keyedCreates.set(idempotencyKey, { fingerprint, fromSessionID, recovery: Boolean(recovery), promise });
       try {
         return await promise;
       } finally {
@@ -1414,6 +1652,7 @@ export const createOpenChamberSessionService = (dependencies) => {
 
   return {
     create,
+    recover: (payload, context) => create(payload?.original, { ...context, recovery: payload?.recovery || {} }),
     archive,
     send: (sessionID, payload) => runExisting('send', sessionID, payload),
     fork: (sessionID, payload) => runExisting('fork', sessionID, payload),
@@ -1435,13 +1674,27 @@ const sendServiceError = (res, error, fallback) => {
 
 export const registerOpenChamberSessionRoutes = (app, dependencies) => {
   const service = dependencies.sessionService || createOpenChamberSessionService(dependencies);
+  const handoffContext = (req) => {
+    const name = 'x-openchamber-handoff-from-session-id';
+    const count = req.rawHeaders.filter((value, index) => index % 2 === 0 && value.toLowerCase() === name).length;
+    if (count > 1) throw new OpenChamberControlError('Duplicate handoff sender header', 400);
+    return { fromSessionID: handoffSender(req.get(name)) };
+  };
 
   app.post('/api/openchamber/sessions', express.json({ limit: '1mb' }), async (req, res) => {
     try {
-      return res.json(await service.create(req.body && typeof req.body === 'object' ? req.body : {}));
+      return res.json(await service.create(req.body && typeof req.body === 'object' ? req.body : {}, handoffContext(req)));
     } catch (error) {
       console.error('[OpenChamberSessions] failed to create session:', error);
       return sendServiceError(res, error, 'Failed to create session');
+    }
+  });
+
+  app.post('/api/openchamber/sessions/recover', express.json({ limit: '1mb' }), async (req, res) => {
+    try {
+      return res.json(await service.recover(req.body, handoffContext(req)));
+    } catch (error) {
+      return sendServiceError(res, error, 'Failed to recover handoff');
     }
   });
 
