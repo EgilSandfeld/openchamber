@@ -659,8 +659,11 @@ export const registerOpenCodeProxy = (app, deps) => {
 
   const forwardSanitizedSessionListRequest = async (req, res, next, logLabel) => {
     try {
-      const upstreamPath = await getRequestUpstreamPath(req);
-      const result = await fetchSessionListPayload(upstreamPath, { req });
+      const useGlobalWindowsSessionList = process.platform === 'win32' &&
+        process.env.OPENCHAMBER_WINDOWS_SESSION_MERGE !== '1' &&
+        logLabel === 'session.list';
+      const upstreamPath = useGlobalWindowsSessionList ? '/session' : await getRequestUpstreamPath(req);
+      const result = await fetchSessionListPayload(upstreamPath, useGlobalWindowsSessionList ? { req: null } : { req });
 
       res.status(result.upstream.status);
       applyForwardProxyResponseHeaders(result.upstream.headers, res);
@@ -809,7 +812,7 @@ export const registerOpenCodeProxy = (app, deps) => {
   });
 
   // Windows: session merge for cross-directory session listing
-  if (process.platform === 'win32') {
+  if (process.platform === 'win32' && process.env.OPENCHAMBER_WINDOWS_SESSION_MERGE === '1') {
     app.get('/api/session', async (req, res, next) => {
       const rawUrl = req.originalUrl || req.url || '';
       if (rawUrl.includes('directory=')) return next();
