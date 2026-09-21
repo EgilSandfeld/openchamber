@@ -21,6 +21,9 @@ const getWorktreeBootstrapStatusMock = vi.fn(async () => ({
 const sessionCreateMock = vi.fn(async () => ({ data: { id: 'ses_123' } }));
 const sessionForkMock = vi.fn(async () => ({ data: { id: 'ses_fork', title: 'Forked session' } }));
 const sessionMessagesMock = vi.fn(async () => ({ data: [] }));
+const sessionMessageMock = vi.fn();
+const sessionGetMock = vi.fn();
+const sessionStatusMock = vi.fn();
 const sessionUpdateMock = vi.fn(async ({ sessionID }) => ({ data: { id: sessionID, time: { archived: 1 } } }));
 
 let existingSessionMessages = [];
@@ -85,6 +88,9 @@ vi.mock('@opencode-ai/sdk/v2', () => ({
       create: sessionCreateMock,
       fork: sessionForkMock,
       messages: sessionMessagesMock,
+      message: sessionMessageMock,
+      get: sessionGetMock,
+      status: sessionStatusMock,
       command: sessionCommandMock,
       update: sessionUpdateMock,
     },
@@ -140,6 +146,9 @@ describe('openchamber session routes', () => {
     sessionMessagesMock.mockReset();
     sessionMessagesMock.mockImplementation(recordedSessionMessages);
     sessionCommandMock.mockReset();
+    sessionMessageMock.mockReset();
+    sessionGetMock.mockReset();
+    sessionStatusMock.mockReset();
     sessionCommandMock.mockResolvedValue({ data: {} });
     commandListMock.mockReset();
     commandListMock.mockResolvedValue({ data: [] });
@@ -260,6 +269,388 @@ describe('openchamber session routes', () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
+  });
+
+  describe('correlated keyed handoffs', () => {
+    const sender = 'ses_f84147f29ffeY092ue1EeJJO73';
+    const receiver = 'ses_f75b7e56bffeNodbIXjDCqtI3s';
+    const header = 'x-openchamber-handoff-from-session-id';
+    const nativeMessage = ({ messageID, sessionID }) => ({ data: {
+      info: { id: messageID, sessionID, role: 'user', agent: 'build', model: { providerID: 'openai', modelID: 'gpt-5.5', variant: 'high' } },
+      parts: [{ id: 'prt_command', type: 'text', messageID, sessionID, text: 'Expanded notion-loop command task' }],
+    } });
+    const payload = { directory: '/repo/∞', title: 'ID-481 ∞', prompt: '/notion-loop task', model: 'openai/gpt-5.5', agent: 'build', variant: 'high', idempotencyKey: 'handoff-test' };
+    const setup = (overrides = {}) => {
+      const sessions = [];
+      const claims = path.join(claimTestRoot, `handoff-${++claimTestSequence}`);
+      const store = createSessionCreateClaimStore({ directory: claims });
+      const originalFetch = globalThis.fetch;
+      globalThis.fetch = vi.fn(async (url, options = {}) => {
+        if (String(url).includes('/experimental/session')) return { ok: true, json: async () => sessions };
+        if (String(url).includes('/session?') && options.method === 'POST') {
+          const body = JSON.parse(options.body);
+          sessions.push({ id: receiver, directory: body.directory, title: body.title, metadata: body.metadata, time: {} });
+          return { ok: true, json: async () => sessions[0] };
+        }
+        const selection = selectionInputResponse(url);
+        if (selection) return selection;
+        throw new Error(`Unexpected fetch ${url}`);
+      });
+      commandListMock.mockResolvedValue({ data: [{ name: 'notion-loop', template: '$ARGUMENTS' }] });
+      sessionCommandMock.mockImplementation(() => new Promise(() => {}));
+      sessionMessageMock.mockImplementation(async (args) => sessionCommandMock.mock.calls.some(([call]) => call.messageID === args.messageID)
+        ? nativeMessage(args) : ({ error: { name: 'NotFound' } }));
+      sessionMessagesMock.mockResolvedValue({ data: [] });
+      sessionStatusMock.mockResolvedValue({ data: { [receiver]: { type: 'idle' } } });
+      sessionGetMock.mockImplementation(async () => ({ data: sessions[0] }));
+      sessionUpdateMock.mockImplementation(async ({ time }) => {
+        sessions[0].time = time;
+        return { data: sessions[0] };
+      });
+      const app = createApp({ sessionCreateClaimStore: store, ...overrides }).app;
+      const post = (body = payload, from = sender) => {
+        const req = request(app).post('/api/openchamber/sessions');
+        if (from !== null) req.set(header, from);
+        return req.send(body);
+      };
+      const recover = (body) => request(app).post('/api/openchamber/sessions/recover').set(header, sender).send(body);
+      const recoveryBody = async () => {
+        const state = await store.read(payload.idempotencyKey);
+        return { original: payload, recovery: {
+          sessionId: receiver, requestFingerprint: state.fingerprint,
+          transcriptCheckpoint: createHash('sha256').update('[]').digest('hex'),
+          admission: { admitted: true, fromSessionID: sender, receiverSessionID: receiver, receiptRefs: ['test:parent-admission'] },
+        } };
+      };
+      return { app, post, recover, recoveryBody, sessions, store, restore: () => { globalThis.fetch = originalFetch; } };
+    };
+
+    it('returns exact acceptance before a pending turn ends and keeps one concurrent receiver/command', async () => {
+      const fixture = setup();
+      try {
+        const responses = await Promise.all([fixture.post(), fixture.post()]);
+        expect(responses.map((response) => response.status)).toEqual([200, 200]);
+        const state = await fixture.store.read(payload.idempotencyKey);
+        expect(responses[0].body).toMatchObject({ sessionId: receiver, directory: '/repo/∞', requestedDirectory: '/repo/∞', title: 'ID-481 ∞', handoffFromSessionId: sender, model: { providerID: 'openai', modelID: 'gpt-5.5' }, agent: 'build', variant: 'high', messageID: state.messageID, promptDispatched: true, dispatchedAsCommand: true });
+        expect(fixture.sessions).toHaveLength(1);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+        expect(sessionCommandMock.mock.calls[0][0]).toMatchObject({ messageID: state.messageID, sessionID: receiver, directory: '/repo/∞', command: 'notion-loop', arguments: 'task', agent: 'build', model: 'openai/gpt-5.5', variant: 'high' });
+        expect(state.fromSessionID).toBe(sender);
+        expect(fixture.sessions[0].metadata.openchamber.sessionCreate.fromSessionID).toBe(sender);
+        expect(JSON.stringify(state)).not.toContain(payload.prompt);
+        expect(JSON.stringify(state)).not.toContain(payload.title);
+        expect(state.fingerprint).toBe(createHash('sha256').update(JSON.stringify({ directory: payload.directory, title: payload.title, prompt: payload.prompt, model: payload.model, agent: payload.agent, variant: payload.variant, goal: false, goalTokenBudget: null })).digest('hex'));
+        await fixture.post().expect(200);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+      } finally { fixture.restore(); }
+    });
+
+    it.each(['sdk-error', 'rejection', 'read-error', 'hung-read', 'reminder', 'wrong-session', 'wrong-selection'])(
+      'does not count %s as acceptance or replay on retry', async (scenario) => {
+        const fixture = setup();
+        try {
+          if (scenario === 'sdk-error') sessionCommandMock.mockResolvedValue({ error: { name: 'Rejected' } });
+          if (scenario === 'rejection') sessionCommandMock.mockRejectedValue(new Error('Rejected'));
+          if (scenario === 'read-error') sessionMessageMock.mockResolvedValue({ error: { name: 'ReadFailed' } });
+          if (scenario === 'hung-read') sessionMessageMock.mockImplementation(() => new Promise(() => {}));
+          if (['reminder', 'wrong-session', 'wrong-selection'].includes(scenario)) {
+            sessionMessageMock.mockImplementation(async (args) => {
+              const result = nativeMessage(args);
+              if (scenario === 'reminder') result.data.info.id = 'msg_reminder';
+              if (scenario === 'wrong-session') result.data.info.sessionID = 'ses_other';
+              if (scenario === 'wrong-selection') result.data.info.agent = 'plan';
+              return result;
+            });
+          }
+          const result = await fixture.post().expect(409);
+          expect(result.body).toMatchObject({ partial: true, partialAction: 'dispatch-unknown', sessionId: receiver, directory: payload.directory });
+          // Subsequent exact evidence can reconcile even after the HTTP caller
+          // or command transport failed; only the original message is accepted.
+          sessionMessageMock.mockImplementation(async (args) => nativeMessage(args));
+          await fixture.post().expect(200);
+          expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+        } finally { fixture.restore(); }
+      }, 12000,
+    );
+
+    it.each(['missing-variant', 'wrong-variant', 'metadata-only', 'empty-text', 'wrong-part-message', 'wrong-part-session', 'synthetic-text', 'ignored-text', 'tool-part'])(
+      'rejects native message evidence with %s', async (scenario) => {
+        const fixture = setup();
+        try {
+          sessionMessageMock.mockImplementation(async (args) => {
+            const result = nativeMessage(args);
+            if (scenario === 'missing-variant') { delete result.data.info.model.variant; result.data.info.variant = 'high'; }
+            if (scenario === 'wrong-variant') result.data.info.model.variant = 'low';
+            if (scenario === 'metadata-only') result.data.parts = [];
+            if (scenario === 'empty-text') result.data.parts[0].text = '  ';
+            if (scenario === 'wrong-part-message') result.data.parts[0].messageID = 'msg_other';
+            if (scenario === 'wrong-part-session') result.data.parts[0].sessionID = 'ses_other';
+            if (scenario === 'synthetic-text') result.data.parts[0].synthetic = true;
+            if (scenario === 'ignored-text') result.data.parts[0].ignored = true;
+            if (scenario === 'tool-part') result.data.parts[0].type = 'tool';
+            return result;
+          });
+          await fixture.post().expect(409);
+          sessionMessageMock.mockImplementation(async (args) => nativeMessage(args));
+          await fixture.post().expect(200);
+          expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+        } finally { fixture.restore(); }
+      }, 12000,
+    );
+
+    it('does not report metadata-only success before a subsequent command failure', async () => {
+      const fixture = setup();
+      try {
+        sessionMessageMock.mockImplementation(async (args) => {
+          const result = nativeMessage(args);
+          result.data.parts = [];
+          return result;
+        });
+        sessionCommandMock.mockImplementation(() => new Promise((resolve) => setTimeout(() => resolve({ error: { name: 'PartsWriteFailed' } }), 50)));
+        await fixture.post().expect(409);
+        expect(sessionMessageMock).toHaveBeenCalled();
+        expect((await fixture.store.read(payload.idempotencyKey)).phase).toBe('dispatching');
+      } finally { fixture.restore(); }
+    });
+
+    it('rejects a fresh notion-loop key without a sender before claim or create effects', async () => {
+      const fixture = setup();
+      try {
+        const claim = vi.spyOn(fixture.store, 'claim');
+        const lock = vi.spyOn(fixture.store, 'acquireLock');
+        const body = { ...payload, idempotencyKey: 'notion-loop:v1:test-key' };
+        await fixture.post(body, null).expect(400);
+        expect(claim).not.toHaveBeenCalled();
+        expect(lock).not.toHaveBeenCalled();
+        expect(fixture.sessions).toHaveLength(0);
+        expect(globalThis.fetch).not.toHaveBeenCalled();
+        expect(sessionCommandMock).not.toHaveBeenCalled();
+        expect(await fixture.store.read(body.idempotencyKey)).toBeNull();
+        await fixture.post(body).expect(200);
+      } finally { fixture.restore(); }
+    });
+
+    it.each([false, true])('preserves lowercase Windows response paths with legacy recovery=%s', async (legacy) => {
+      const mixed = 'B:\\dev\\DRE\\Worktrees\\Feature';
+      const wire = 'b:\\dev\\dre\\worktrees\\feature';
+      const fixture = setup({ validateDirectoryPath: async () => ({ ok: true, directory: mixed }) });
+      const body = { ...payload, directory: wire };
+      try {
+        const initial = await fixture.post(body, legacy ? null : sender).expect(200);
+        expect(initial.body).toMatchObject({ directory: wire, requestedDirectory: wire, handoffFromSessionId: legacy ? null : sender });
+        const retry = await fixture.post(body, legacy ? null : sender).expect(200);
+        expect(retry.body).toMatchObject({ directory: wire, requestedDirectory: wire, handoffFromSessionId: legacy ? null : sender });
+        expect(initial.body).not.toHaveProperty('fromSessionID');
+        expect((await fixture.store.read(payload.idempotencyKey)).directory).toBe(mixed);
+        expect(sessionCommandMock.mock.calls[0][0].directory).toBe(mixed);
+        if (legacy) {
+          fixture.sessions[0].time.archived = 1;
+          const recovery = await fixture.recoveryBody();
+          recovery.original = body;
+          recovery.recovery.lineageMigration = { fromSessionID: sender, originalSenderEvidenceRef: 'test:original-sender' };
+          const result = await fixture.recover(recovery).expect(200);
+          expect(result.body).toMatchObject({ directory: wire, requestedDirectory: wire, handoffFromSessionId: sender, lineageSource: 'explicit-migration' });
+          expect((await fixture.recover(recovery).expect(200)).body).toMatchObject({ directory: wire, handoffFromSessionId: sender });
+          const state = await fixture.store.read(payload.idempotencyKey);
+          expect(state.fromSessionID).toBeUndefined();
+          expect(state.recovery.fromSessionID).toBe(sender);
+        }
+      } finally { fixture.restore(); }
+    });
+
+    it('bounds an unresolved unarchive without aborting, retaining the lock, or replaying', async () => {
+      const fixture = setup();
+      try {
+        await fixture.post().expect(200);
+        fixture.sessions[0].time.archived = 1;
+        sessionUpdateMock.mockImplementation(() => new Promise(() => {}));
+        const body = await fixture.recoveryBody();
+        const first = await fixture.recover(body).expect(409);
+        expect(first.body.partialAction).toBe('recovery-unknown');
+        expect((await fixture.store.read(payload.idempotencyKey)).recovery.messageID).toMatch(/^msg_/);
+        const retry = await fixture.recover(body).expect(409);
+        expect(retry.body.partialAction).toBe('recovery-unknown');
+        expect(sessionUpdateMock).toHaveBeenCalledTimes(1);
+        expect(sessionUpdateMock.mock.calls[0]).toHaveLength(1);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+      } finally { fixture.restore(); }
+    }, 12000);
+
+    it.each(['missing', 'error', 'rejected', 'duplicate'])('fails closed on %s command discovery', async (scenario) => {
+      const fixture = setup();
+      try {
+        if (scenario === 'missing') commandListMock.mockResolvedValue({ data: [] });
+        if (scenario === 'error') commandListMock.mockResolvedValue({ error: {} });
+        if (scenario === 'rejected') commandListMock.mockRejectedValue(new Error('offline'));
+        if (scenario === 'duplicate') commandListMock.mockResolvedValue({ data: [{ name: 'notion-loop' }, { name: 'notion-loop' }] });
+        const response = await fixture.post();
+        expect(response.status).toBeGreaterThanOrEqual(400);
+        expect(sessionCommandMock).not.toHaveBeenCalled();
+        expect(globalThis.fetch.mock.calls.some(([url]) => String(url).includes('prompt_async'))).toBe(false);
+      } finally { fixture.restore(); }
+    });
+
+    it('rejects changed, missing, malformed and duplicate sender headers, including cached results', async () => {
+      const fixture = setup();
+      try {
+        await fixture.post().expect(200);
+        await fixture.post(payload, null).expect(409);
+        await fixture.post(payload, 'ses_other').expect(409);
+        await fixture.post(payload, `${sender},${sender}`).expect(400);
+        await fixture.post(payload, ['ses_one', 'ses_two']).expect(400);
+        await fixture.post(payload, 'ses_' + 'x'.repeat(125)).expect(400);
+        fixture.sessions.push({ ...fixture.sessions[0], id: 'ses_duplicate' });
+        await fixture.post().expect(409);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+      } finally { fixture.restore(); }
+    });
+
+    it('does not adopt missing historical lineage in normal create or accept archived cached success', async () => {
+      const fixture = setup();
+      try {
+        await fixture.post(payload, null).expect(200);
+        await fixture.post().expect(409);
+        expect((await fixture.store.read(payload.idempotencyKey)).fromSessionID).toBeUndefined();
+        fixture.sessions[0].time.archived = 1;
+        await fixture.post(payload, null).expect(409);
+        expect(sessionUpdateMock).not.toHaveBeenCalled();
+        expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+      } finally { fixture.restore(); }
+    });
+
+    it('reserves dispatch before command invocation and does not resend after a final-write crash', async () => {
+      const fixture = setup();
+      const write = fixture.store.write;
+      try {
+        fixture.store.write = async (state) => {
+          if (state.phase === 'dispatched') throw new Error('simulated crash after acceptance');
+          return write(state);
+        };
+        sessionCommandMock.mockImplementation(async ({ messageID }) => {
+          expect(await fixture.store.read(payload.idempotencyKey)).toMatchObject({ phase: 'dispatching', messageID });
+          return new Promise(() => {});
+        });
+        await fixture.post().expect(500);
+        await fixture.post().expect(200);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+      } finally { fixture.restore(); }
+    });
+
+    it('consumes a durably reserved command even if the process fails before invocation', async () => {
+      const fixture = setup();
+      const write = fixture.store.write;
+      try {
+        fixture.store.write = async (state) => {
+          const result = await write(state);
+          if (state.phase === 'dispatching') throw new Error('crash after reservation before invocation');
+          return result;
+        };
+        await fixture.post().expect(500);
+        await fixture.post().expect(409);
+        expect(sessionCommandMock).not.toHaveBeenCalled();
+        expect((await fixture.store.read(payload.idempotencyKey)).messageID).toMatch(/^msg_/);
+      } finally { fixture.restore(); }
+    }, 12000);
+
+    it('checks lineage while the first create is in flight', async () => {
+      const fixture = setup();
+      let release;
+      let started;
+      const waiting = new Promise((resolve) => { started = resolve; });
+      commandListMock.mockImplementation(() => { started(); return new Promise((resolve) => { release = resolve; }); });
+      try {
+        const first = fixture.post().then((response) => response);
+        await waiting;
+        await fixture.post(payload, 'ses_other').expect(409);
+        await fixture.post(payload, null).expect(409);
+        release({ data: [{ name: 'notion-loop' }] });
+        expect((await first).status).toBe(200);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+      } finally { fixture.restore(); }
+    });
+
+    it('recovers the same archived receiver once and retries only the new message', async () => {
+      const fixture = setup();
+      try {
+        await fixture.post().expect(200);
+        const originalMessage = (await fixture.store.read(payload.idempotencyKey)).messageID;
+        fixture.sessions[0].time.archived = 1;
+        const body = await fixture.recoveryBody();
+        const results = await Promise.all([fixture.recover(body), fixture.recover(body)]);
+        expect(results.map((response) => response.status).sort()).toEqual([200, 409]);
+        const state = await fixture.store.read(payload.idempotencyKey);
+        expect(state.recovery.messageID).not.toBe(originalMessage);
+        expect(state.recovery.admission).toEqual(body.recovery.admission);
+        const retry = await fixture.recover(body).expect(200);
+        expect(retry.body.messageID).toBe(state.recovery.messageID);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(2);
+        expect(sessionUpdateMock).toHaveBeenCalledTimes(1);
+        expect(fixture.sessions).toHaveLength(1);
+        await fixture.post().expect(409);
+      } finally { fixture.restore(); }
+    });
+
+    it.each(['busy', 'unknown', 'status-error', 'checkpoint', 'admission', 'fingerprint', 'receiver', 'directory'])(
+      'does not mutate recovery on invalid %s', async (scenario) => {
+        const fixture = setup();
+        try {
+          await fixture.post().expect(200);
+          fixture.sessions[0].time.archived = 1;
+          const body = await fixture.recoveryBody();
+          if (scenario === 'busy') sessionStatusMock.mockResolvedValue({ data: { [receiver]: { type: 'busy' } } });
+          if (scenario === 'unknown') sessionStatusMock.mockResolvedValue({ data: null });
+          if (scenario === 'status-error') sessionStatusMock.mockResolvedValue({ error: {} });
+          if (scenario === 'checkpoint') body.recovery.transcriptCheckpoint = 'a'.repeat(64);
+          if (scenario === 'admission') delete body.recovery.admission;
+          if (scenario === 'fingerprint') body.recovery.requestFingerprint = 'a'.repeat(64);
+          if (scenario === 'receiver') body.recovery.sessionId = 'ses_other';
+          if (scenario === 'directory') body.original = { ...payload, directory: '/wrong' };
+          expect((await fixture.recover(body)).status).toBeGreaterThanOrEqual(400);
+          expect(sessionUpdateMock).not.toHaveBeenCalled();
+          expect(sessionCommandMock).toHaveBeenCalledTimes(1);
+          expect((await fixture.store.read(payload.idempotencyKey)).recovery).toBeUndefined();
+        } finally { fixture.restore(); }
+      },
+    );
+
+    it.each(['reservation', 'unarchive', 'readback', 'dispatch'])('does not repeat a recovery after a %s boundary failure', async (boundary) => {
+      const fixture = setup();
+      try {
+        await fixture.post().expect(200);
+        fixture.sessions[0].time.archived = 1;
+        const body = await fixture.recoveryBody();
+        if (boundary === 'reservation') {
+          const write = fixture.store.write;
+          fixture.store.write = async (state) => { const result = await write(state); if (state.recovery) throw new Error('crash after reservation'); return result; };
+        }
+        if (boundary === 'unarchive') sessionUpdateMock.mockRejectedValue(new Error('ambiguous update'));
+        if (boundary === 'readback') sessionGetMock.mockResolvedValue({ error: {} });
+        if (boundary === 'dispatch') sessionCommandMock.mockRejectedValue(new Error('ambiguous dispatch'));
+        expect((await fixture.recover(body)).status).toBeGreaterThanOrEqual(400);
+        const commands = sessionCommandMock.mock.calls.length;
+        const updates = sessionUpdateMock.mock.calls.length;
+        await fixture.recover(body);
+        expect(sessionCommandMock).toHaveBeenCalledTimes(commands);
+        expect(sessionUpdateMock).toHaveBeenCalledTimes(updates);
+      } finally { fixture.restore(); }
+    }, 12000);
+
+    it('records explicit legacy lineage migration without rewriting history', async () => {
+      const fixture = setup();
+      try {
+        await fixture.post(payload, null).expect(200);
+        fixture.sessions[0].time.archived = 1;
+        const body = await fixture.recoveryBody();
+        await fixture.recover(body).expect(409);
+        body.recovery.lineageMigration = { fromSessionID: sender, originalSenderEvidenceRef: 'test:original-sender-evidence' };
+        sessionStatusMock.mockResolvedValue({ data: {} }); // Native OpenCode omits idle sessions.
+        await fixture.recover(body).expect(200);
+        const state = await fixture.store.read(payload.idempotencyKey);
+        expect(state.fromSessionID).toBeUndefined();
+        expect(state.recovery.lineageMigration).toEqual(body.recovery.lineageMigration);
+        expect(fixture.sessions[0].metadata.openchamber.sessionCreate.fromSessionID).toBeUndefined();
+      } finally { fixture.restore(); }
+    });
   });
 
   it('percent-encodes the directory header for non-ASCII checkout paths', async () => {
@@ -1157,6 +1548,44 @@ describe('openchamber session routes', () => {
       }]);
       const promptCall = fetchMock.mock.calls.find(([url]) => String(url).includes('/prompt_async'));
       expect(JSON.parse(promptCall?.[1]?.body).model).toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
+
+  it('routes a keyed ordinary Auto prompt once and reuses its dispatch result', async () => {
+    const originalFetch = globalThis.fetch;
+    const sessions = [];
+    const fetchMock = vi.fn(async (url, options = {}) => {
+      const text = String(url);
+      if (text.includes('/experimental/session')) return { ok: true, json: async () => ({ data: sessions }) };
+      if (text.includes('/prompt_async')) return { ok: true, text: async () => '' };
+      if (text.includes('/session/ses_auto') && options.method === 'GET') return { ok: true, json: async () => sessions[0] };
+      if (text.includes('/session?directory') && options.method === 'POST') {
+        const body = JSON.parse(options.body);
+        sessions.push({ id: 'ses_auto', directory: '/repo/app', metadata: body.metadata });
+        return { ok: true, json: async () => ({ id: 'ses_auto' }) };
+      }
+      return selectionInputResponse(url);
+    });
+    globalThis.fetch = fetchMock;
+    const resolvePromptBody = vi.fn(async (body) => {
+      body.model = { providerID: 'openai', modelID: 'gpt-5.5' };
+    });
+    const { app } = createApp({
+      readSettingsFromDiskMigrated: async () => ({ defaultModel: 'openchamber/auto', defaultAgent: 'build', projects: [{ id: 'proj_1', path: '/repo/app' }] }),
+      resolvePromptBody,
+    });
+    try {
+      const payload = { directory: '/repo/app', prompt: 'Run this', idempotencyKey: 'auto-key' };
+      await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+      const retry = await request(app).post('/api/openchamber/sessions').send(payload).expect(200);
+
+      expect(retry.body).toMatchObject({ sessionId: 'ses_auto', reused: true, promptDispatched: true });
+      expect(resolvePromptBody).toHaveBeenCalledTimes(1);
+      const promptCalls = fetchMock.mock.calls.filter(([url]) => String(url).includes('/prompt_async'));
+      expect(promptCalls).toHaveLength(1);
+      expect(JSON.parse(promptCalls[0][1].body).model).toEqual({ providerID: 'openai', modelID: 'gpt-5.5' });
     } finally {
       globalThis.fetch = originalFetch;
     }
