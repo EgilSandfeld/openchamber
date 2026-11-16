@@ -3,6 +3,7 @@ import { updateDesktopSettings } from '@/lib/persistence';
 import {
   createSidebarSectionId,
   EMPTY_SIDEBAR_SECTION_FILTER,
+  hasSidebarSectionConditions,
   SIDEBAR_PIN_LISTS_MAX,
   SIDEBAR_SECTIONS_MAX,
   type CustomSidebarSection,
@@ -90,9 +91,16 @@ export const removeFolderFromSections = (id: string): void => stopAskingFor('fol
 const stopAskingFor = (category: 'pins' | 'folders', id: string): void => {
   const current = useSessionDisplayStore.getState().sections;
   const sections = current.flatMap((entry): SidebarSectionEntry[] => {
-    if (entry.kind !== 'custom' || !entry.filter[category].includes(id)) return [entry];
-    const values = entry.filter[category].filter((value) => value !== id);
-    return values.length === 0 ? [] : [{ ...entry, filter: { ...entry.filter, [category]: values } }];
+    if (entry.kind !== 'custom') return [entry];
+    const included = entry.filter[category].includes(id);
+    const excluded = entry.filter.exclude?.[category].includes(id) === true;
+    if (!included && !excluded) return [entry];
+    const filter = { ...entry.filter, [category]: entry.filter[category].filter((value) => value !== id) };
+    if (included && filter[category].length === 0) return [];
+    if (excluded && filter.exclude) {
+      filter.exclude = { ...filter.exclude, [category]: filter.exclude[category].filter((value) => value !== id) };
+    }
+    return hasSidebarSectionConditions(filter) ? [{ ...entry, filter }] : [];
   });
   if (sections.length !== current.length || sections.some((entry, index) => entry !== current[index])) saveSidebarSections(sections);
 };

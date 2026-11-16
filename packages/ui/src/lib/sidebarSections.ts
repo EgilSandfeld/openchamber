@@ -6,19 +6,19 @@ const BUILTIN_SIDEBAR_SECTION_IDS = ['pages', 'chats', 'pinned', 'work', 'projec
 export type BuiltinSidebarSectionId = typeof BUILTIN_SIDEBAR_SECTION_IDS[number];
 
 export const SIDEBAR_SECTION_STATES = ['running', 'needs-answer', 'unread', 'failed', 'looks-done'] as const;
-export type SidebarSectionState = typeof SIDEBAR_SECTION_STATES[number];
+type SidebarSectionState = typeof SIDEBAR_SECTION_STATES[number];
 export const SIDEBAR_SECTION_WORK_STATES = ['in-work', 'done'] as const;
-export type SidebarSectionWorkState = typeof SIDEBAR_SECTION_WORK_STATES[number];
+type SidebarSectionWorkState = typeof SIDEBAR_SECTION_WORK_STATES[number];
 export const SIDEBAR_SECTION_KINDS = ['session', 'worktree', 'space', 'run', 'scheduled'] as const;
 export type SidebarSectionKind = typeof SIDEBAR_SECTION_KINDS[number];
 export const SIDEBAR_SECTION_LINKS = ['pr', 'issue', 'tracker', 'plan', 'goal'] as const;
-export type SidebarSectionLink = typeof SIDEBAR_SECTION_LINKS[number];
+type SidebarSectionLink = typeof SIDEBAR_SECTION_LINKS[number];
 export const SIDEBAR_SECTION_ACTIVITY = ['any', 'today', 'two-days', 'week', 'stalled'] as const;
 export type SidebarSectionActivity = typeof SIDEBAR_SECTION_ACTIVITY[number];
 
 export const DEFAULT_PIN_LIST = 'pinned';
 
-export type SidebarSectionFilter = {
+type SidebarSectionFilterValues = {
   states: readonly SidebarSectionState[];
   work: readonly SidebarSectionWorkState[];
   pins: readonly string[];
@@ -28,6 +28,10 @@ export type SidebarSectionFilter = {
   folders: readonly string[];
   activity: SidebarSectionActivity;
   text: readonly string[];
+};
+
+export type SidebarSectionFilter = SidebarSectionFilterValues & {
+  exclude?: SidebarSectionFilterValues;
 };
 
 export type CustomSidebarSection = {
@@ -81,7 +85,7 @@ const idList = (schema: z.ZodType<string>) => z.array(z.unknown()).transform((en
 const ids = idList(idSchema);
 const projectIds = idList(projectIdSchema);
 
-const filterSchema = z.object({
+const filterValuesSchema = z.object({
   states: chips(SIDEBAR_SECTION_STATES).catch([]),
   work: chips(SIDEBAR_SECTION_WORK_STATES).catch([]),
   pins: ids.catch([]),
@@ -98,6 +102,10 @@ const filterSchema = z.object({
   )).catch([]),
 }).partial();
 
+const filterSchema = filterValuesSchema.extend({
+  exclude: filterValuesSchema.optional().catch(undefined),
+});
+
 const customSchema = z.object({
   kind: z.literal('custom'),
   id: idSchema,
@@ -111,21 +119,24 @@ const customSchema = z.object({
 const builtinIdSchema = z.enum(BUILTIN_SIDEBAR_SECTION_IDS);
 const builtinSchema = z.object({ kind: z.literal('builtin'), id: builtinIdSchema });
 
-const toFilter = (filter: z.infer<typeof filterSchema>, grouping: 'time' | 'project'): SidebarSectionFilter => (
-  grouping === 'project'
-    ? { ...EMPTY_SIDEBAR_SECTION_FILTER, projectIds: filter.projectIds ?? [] }
-    : {
-      states: filter.states ?? [],
-      work: filter.work ?? [],
-      pins: filter.pins ?? [],
-      kinds: filter.kinds ?? [],
-      links: filter.links ?? [],
-      projectIds: filter.projectIds ?? [],
-      folders: filter.folders ?? [],
-      activity: filter.activity ?? 'any',
-      text: filter.text ?? [],
-    }
-);
+const toFilterValues = (filter: z.infer<typeof filterValuesSchema>): SidebarSectionFilterValues => ({
+  states: filter.states ?? [],
+  work: filter.work ?? [],
+  pins: filter.pins ?? [],
+  kinds: filter.kinds ?? [],
+  links: filter.links ?? [],
+  projectIds: filter.projectIds ?? [],
+  folders: filter.folders ?? [],
+  activity: filter.activity ?? 'any',
+  text: filter.text ?? [],
+});
+
+const toFilter = (filter: z.infer<typeof filterSchema>, grouping: 'time' | 'project'): SidebarSectionFilter => {
+  if (grouping === 'project') return { ...EMPTY_SIDEBAR_SECTION_FILTER, projectIds: filter.projectIds ?? [] };
+  const result: SidebarSectionFilter = toFilterValues(filter);
+  if (filter.exclude) result.exclude = toFilterValues(filter.exclude);
+  return result;
+};
 
 export const DEFAULT_SIDEBAR_SECTIONS: readonly SidebarSectionEntry[] = BUILTIN_SIDEBAR_SECTION_IDS.map((id) => ({ kind: 'builtin', id }));
 
@@ -188,12 +199,20 @@ export const hasSidebarSectionConditions = (filter: SidebarSectionFilter): boole
   || filter.folders.length > 0
   || filter.activity !== 'any'
   || filter.text.length > 0
+  || (filter.exclude !== undefined && hasSidebarSectionConditions(filter.exclude))
 );
 
-export const sidebarSectionReadsPlans = (filter: SidebarSectionFilter): boolean => filter.links.includes('plan');
+export const sidebarSectionReadsPlans = (filter: SidebarSectionFilter): boolean => (
+  filter.links.includes('plan') || filter.exclude?.links.includes('plan') === true
+);
 
 export const sidebarSectionReadsLiveState = (filter: SidebarSectionFilter): boolean => (
   filter.states.some((state) => state !== 'looks-done')
+  || filter.exclude?.states.some((state) => state !== 'looks-done') === true
+);
+
+export const sidebarSectionReadsActivity = (filter: SidebarSectionFilter): boolean => (
+  filter.activity !== 'any' || (filter.exclude !== undefined && filter.exclude.activity !== 'any')
 );
 
 export type SidebarWorkFacts = {
@@ -213,6 +232,7 @@ export type SidebarWorkFacts = {
   hasIssue: boolean;
   hasTrackerItem: boolean;
   hasPlan: boolean;
+  planKnown: boolean;
   hasGoal: boolean;
   lastActivityAt: number;
   texts: readonly string[];
@@ -258,6 +278,19 @@ const matchesLink = (link: SidebarSectionLink, facts: SidebarWorkFacts): boolean
 };
 
 export const matchesSidebarSectionFilter = (filter: SidebarSectionFilter, facts: SidebarWorkFacts, now: number): boolean => {
+  const excluded = filter.exclude;
+  if (excluded) {
+    if (excluded.links.includes('plan') && !facts.planKnown) return false;
+    if (excluded.states.some((state) => matchesState(state, facts))) return false;
+    if (excluded.work.some((state) => (state === 'in-work' ? facts.inWork : facts.done))) return false;
+    if (facts.pin !== null && excluded.pins.includes(facts.pin)) return false;
+    if (excluded.kinds.some((kind) => (kind === 'scheduled' ? facts.scheduled : kind === facts.kind))) return false;
+    if (excluded.links.some((link) => matchesLink(link, facts))) return false;
+    if (facts.projectId !== null && excluded.projectIds.includes(facts.projectId)) return false;
+    if (facts.folderId !== null && excluded.folders.includes(facts.folderId)) return false;
+    if (excluded.text.some((phrase) => matchesRankQuery(facts.texts, phrase, SIDEBAR_SEARCH))) return false;
+    if (excluded.activity !== 'any' && matchesActivity(excluded.activity, facts.lastActivityAt, now)) return false;
+  }
   if (filter.states.length > 0 && !filter.states.some((state) => matchesState(state, facts))) return false;
   if (filter.work.length > 0 && !filter.work.some((state) => (state === 'in-work' ? facts.inWork : facts.done))) return false;
   if (filter.pins.length > 0 && (facts.pin === null || !filter.pins.includes(facts.pin))) return false;

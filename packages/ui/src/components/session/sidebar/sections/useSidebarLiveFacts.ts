@@ -12,7 +12,7 @@ import { useProjectContextStore } from '@/stores/useProjectContextStore';
 import { runBackgroundNetworkTask } from '@/lib/background-network';
 import { subscribeOpenchamberEvents } from '@/lib/openchamberEvents';
 import { resolveProjectContextId, type ProjectRef } from '@/lib/projectContextApi';
-import { EMPTY_SIDEBAR_LIVE_FACTS, type SidebarLiveFacts } from './workFacts';
+import { EMPTY_SIDEBAR_LIVE_FACTS, type SidebarLiveFacts, type SidebarPlanFacts } from './workFacts';
 
 const EMPTY_IDS: ReadonlySet<string> = new Set();
 type BlockingMap = ReturnType<typeof useGlobalBlockingRequestsStore.getState>['bySession'];
@@ -78,9 +78,9 @@ export const useSidebarSectionsNow = (active: boolean): number => {
   return hourStart;
 };
 
-const EMPTY_PLAN_SESSIONS: ReadonlySet<string> = new Set();
+const EMPTY_PLAN_FACTS: SidebarPlanFacts = { sessionIds: new Set(), knownProjectIds: new Set() };
 
-export const useSidebarPlanSessions = (projects: readonly ProjectRef[]): ReadonlySet<string> => {
+export const useSidebarPlanFacts = (projects: readonly ProjectRef[]): SidebarPlanFacts => {
   const enabled = projects.length > 0;
   const entries = useProjectContextStore((state) => (enabled ? state.entries : null));
   React.useEffect(() => {
@@ -101,11 +101,14 @@ export const useSidebarPlanSessions = (projects: readonly ProjectRef[]): Readonl
     });
   }, [enabled, projects]);
   return React.useMemo(() => {
-    if (!entries) return EMPTY_PLAN_SESSIONS;
+    if (!entries) return EMPTY_PLAN_FACTS;
     const ids = new Set<string>();
+    const knownProjectIds = new Set<string>();
     for (const project of projects) {
-      for (const plan of entries[resolveProjectContextId(project)]?.plans ?? []) if (plan.session) ids.add(plan.session.sessionId);
+      const entry = entries[resolveProjectContextId(project)];
+      if (entry?.loaded) knownProjectIds.add(project.id);
+      for (const plan of entry?.plans ?? []) if (plan.session) ids.add(plan.session.sessionId);
     }
-    return ids;
+    return { sessionIds: ids, knownProjectIds };
   }, [entries, projects]);
 };
