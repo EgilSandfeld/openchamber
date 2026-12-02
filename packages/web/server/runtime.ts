@@ -1373,7 +1373,6 @@ const extensionWaitsRuntime = createExtensionWaitsRuntime({
   isSessionArchived: (sessionID) => openChamberSessionService.sessionArchive.isArchived(sessionID),
   insideSpace: Boolean(process.env.OPENCHAMBER_SPACE_IDLE_STOP_FILE),
 });
-extensionWaitsRuntime.start(globalMessageStreamHub);
 const laterPagesRuntime = createLaterPages({
   dataDir: OPENCHAMBER_DATA_DIR,
   buildOpenCodeUrl,
@@ -2296,6 +2295,7 @@ const bootstrapOpenCodeAtStartup = async (...args: Parameters<typeof openCodeLif
   finishOpenCodeBootstrap();
 };
 const finishOpenCodeBootstrap = () => {
+  if (!isShuttingDown) extensionWaitsRuntime.start(globalMessageStreamHub);
   scheduleOpenCodeApiDetection();
   if (openCodeLifecycleState.openCodeProcess && !openCodeLifecycleState.isExternalOpenCode) {
     startHealthMonitoring();
